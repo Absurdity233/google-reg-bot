@@ -33,7 +33,12 @@ from playwright.sync_api import Page
 from playwright.sync_api import TimeoutError as PWTimeout
 
 from .captcha import CaptchaConfig, CaptchaSolver
-from .flow_signals import extract_verify_link, is_crossflow, is_email_choice
+from .flow_signals import (
+    extract_verify_link,
+    is_crossflow,
+    is_email_choice,
+    is_samedevice_check,
+)
 from .humanize import Humanizer
 from .sms import BaseSmsProvider, SmsError, country_id_for
 
@@ -288,6 +293,17 @@ class Registrar:
                 if tag == "done":
                     return self._success()
 
+                if tag == "crossflow_device":
+                    # 移动身份下的同设备验证：按钮文字为空，只有 aria-label。
+                    # 实测 <a aria-label="Continue" jsname="hSRGPd">，纯文本匹配永远打不中。
+                    self.log("  ⟳ 同设备验证，尝试 Continue")
+                    if self._click_aria(["Continue", "继续", "Weiter", "Continuer"]):
+                        time.sleep(random.uniform(2.0, 3.5))
+                        if self._signature() not in ("crossflow_device", "crossflow"):
+                            self.log("  [OK] 同设备验证通过")
+                            continue
+                    raise RegError(FailCode.CROSSFLOW, "samedevice check not passed")
+
                 if tag == "crossflow":
                     # 跨设备验证（QR / g.co/verify）：Google 要求一台真实设备点一次。
                     # 配了 crossflow_wait_s 就进入"人工协助"：打印链接、轮询等待，
@@ -533,6 +549,9 @@ class Registrar:
         body = self._text()
         if any(re.search(p, body) for p in PHONE_REUSE_PATTERNS):
             return "phone_rejected"
+        # 同一设备验证（移动身份）：比 QR 好办，点 Continue 即可
+        if is_samedevice_check(self.page.url, body):
+            return "crossflow_device"
         # 跨设备验证（QR / g.co/verify）：这是死路，不是手机号输入页。
         # 必须在"要不要填手机号"之前判定，否则会去点一个不存在的号码框。
         if is_crossflow(self.page.url, body):
@@ -719,13 +738,22 @@ class Registrar:
                 continue
         js = """
         (words) => {
-          const nodes = [...document.querySelectorAll(
+          const wanted = words.map(w => w.toLowerCase());
+          // 第一轮：语义上的按钮
+          let nodes = [...document.querySelectorAll(
             'button, div[role=button], span[role=button], a[role=button], input[type=submit]'
           )];
           for (const n of nodes) {
             const t = (n.innerText || n.value || '').trim().toLowerCase();
-            if (!t) continue;
-            if (words.some(w => t === w.toLowerCase())) { n.click(); return t; }
+            if (t && wanted.includes(t)) { n.click(); return t; }
+          }
+          // 第二轮：Google 常把"链接式操作"渲染成普通 span/div/a，
+          // 用叶子节点 + 精确文本兜底，避免点到容器上
+          nodes = [...document.querySelectorAll('a, span, div, li')];
+          for (const n of nodes) {
+            if (n.children.length > 2) continue;
+            const t = (n.innerText || '').trim().toLowerCase();
+            if (t && wanted.includes(t)) { n.click(); return t; }
           }
           return null;
         }
@@ -736,6 +764,59 @@ class Registrar:
                 return True
         except Exception:
             pass
+        return False
+
+    def _click_action_text(self, pattern: str) -> bool:
+        """
+        点"文字型操作"（如 Create your own Gmail address）。
+
+        这类元素通常不是 <button>：文字散在嵌套 span 里，
+        querySelectorAll 按 innerText 精确匹配会全部落空。
+        Playwright 的 text 引擎会返回**最小的**匹配元素，
+        再用 closest('a,button,[role=button]') 上溯到真正可点的祖先。
+        """
+        try:
+            loc = self.page.get_by_text(re.compile(pattern, re.I))
+            if loc.count() == 0:
+                return False
+            handle = loc.first.element_handle()
+            if handle is None:
+                return False
+            self.page.evaluate(
+                """(e) => {
+                    const t = e.closest('a,button,[role=button],[jsname]') || e;
+                    t.click();
+                }""",
+                handle,
+            )
+            time.sleep(random.uniform(0.6, 1.2))
+            return True
+        except Exception:
+            return False
+
+    def _click_aria(self, labels: list[str]) -> bool:
+        """
+        按 aria-label 点。Google 的"继续"经常是 <a aria-label="Continue"> 且**没有文本**，
+        所有按 innerText 匹配的办法（get_by_role、JS 文本匹配）都会落空。
+        """
+        for lab in labels:
+            for sel in (f'[aria-label="{lab}"]', f'[aria-label*="{lab}" i]'):
+                try:
+                    els = self.page.query_selector_all(sel)
+                except Exception:
+                    continue
+                for el in els:
+                    try:
+                        if not el.is_visible():
+                            continue
+                        if self.h:
+                            self.h.click_element(el)
+                        else:
+                            el.click()
+                        time.sleep(random.uniform(0.8, 1.6))
+                        return True
+                    except Exception:
+                        continue
         return False
 
     def _next(self) -> None:
@@ -837,13 +918,20 @@ class Registrar:
                     break
             if sel_used:
                 break
-            if not self._click_word([
-                "Create your own Gmail address", "创建您自己的 Gmail 地址",
-                "建立自己的 Gmail 地址", "Gmail アドレスを作成",
-                "Eigene Gmail-Adresse erstellen",
-            ]):
-                break
-            time.sleep(random.uniform(0.8, 1.5))
+            # 先试文字型操作（Google 把这类链接渲染成嵌套 span）
+            if not self._click_action_text(r"own gmail address|创建您自己的 ?gmail|gmail アドレスを作成"):
+                if not self._click_word([
+                    "Create your own Gmail address", "创建您自己的 Gmail 地址",
+                    "建立自己的 Gmail 地址", "Gmail アドレスを作成",
+                    "Eigene Gmail-Adresse erstellen",
+                ]):
+                    break
+            # 点了之后输入框可能要等一会才渲染，轮询而不是死等一次
+            for _ in range(10):
+                time.sleep(0.5)
+                if self.page.query_selector('input[name="Username"]') or \
+                        self.page.query_selector('input[name="username"]'):
+                    break
 
         if not sel_used:
             raise RegError(FailCode.SELECTOR, "username input not found")

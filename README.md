@@ -154,7 +154,53 @@ name → birthday → username → password → verify_info → phone → code �
 > 实测同一台机器上，共享/机房出口几乎必然触发 `crossflow`。这就是为什么
 > 「住宅 IP」不是可选项：它决定的不是"能不能过"，而是"Google 给不给你短信选项"。
 
-### 3.5.2 网络：规则模式与 DoH
+### 3.5.2 为什么必须用移动身份（关键）
+
+`crossflowverification` 这个门有 **两种形态**，取决于 Google 认为你在什么设备上：
+
+| 身份 | 形态 | 要求 | 可自动化 |
+|---|---|---|---|
+| 桌面（Windows/macOS 浏览器） | `/signup/crossflowverification/initial` — "Scan the QR code with your phone" | **第二台真手机**扫码 | 否 |
+| 移动（Pixel 7 模拟） | `/signup/crossflowverification/samedevice` — "Do a device check / Use this phone to verify" | 本设备完成设备检查 | 部分 |
+
+这条结论来自两个独立开源项目的实测记录，并在本机复现：
+
+- [`invasion007/AutoSignUp`](https://github.com/invasion007/AutoSignUp) `docs/FINDINGS.md`：
+  「使用 Playwright 的 `devices["Pixel 7"]` 模拟移动设备注册时，Google 提供的是 **SMS 短信验证**，
+  而非 QR 码扫描」（桌面路径全部需要 QR，包括 use-existing-email 和 YouTube 路径）
+- [`kingdudely/Roblox-Account-Generator`](https://github.com/kingdudely/Roblox-Account-Generator)
+  `docs/GOOGLE_SUPPLY.md`：桌面所有入口最后都汇到同一个 `crossflowverification` 门，
+  且该门"已不是手机号输入框，而是跨设备验证"
+
+开启方式：
+
+```yaml
+runtime:
+  engine: playwright    # 移动模拟只能走 Chromium 设备描述符
+  mobile: true
+  device: "Pixel 7"
+```
+
+```
+python tools/selector_probe.py -c config.mobile.yaml --engine playwright --deep
+  name → birthday → username → password → crossflow_device   （不再是 QR）
+```
+
+**但移动身份不等于免验证**：本机在共享/机房出口下，移动模式拿到的是
+`samedevice` 设备检查，点 Continue 后仍停在原页 —— 说明 Google 要的是真实设备证明。
+按上面的社区结论，**移动身份 + 干净住宅 IP** 才会走到 `/devicephoneverification/consent`（短信）。
+
+一句话：`mobile` 把"必须第二台手机扫码"降级成"可能需要设备证明"，
+**出口 IP 才是决定给不给短信的那个变量**。
+
+### 3.5.3 按钮要点 aria-label，不是文本
+
+Google 的"继续"实测是 `<a aria-label="Continue" jsname="hSRGPd">`，**innerText 为空**。
+所有按文字匹配的办法（`get_by_role`、JS 扫 innerText）都打不中。
+`registrar._click_aria()` 就是为此存在；同理"Create your own Gmail address"是嵌套 span，
+要用 Playwright 的 text 引擎取最小元素、再 `closest('a,button,[role=button]')` 上溯。
+
+### 3.6 网络：规则模式与 DoH
 
 跑之前确认本机代理是**规则模式**而不是直连模式。FlClash 的运行时配置在
 `%APPDATA%\com.follow\clash\config.yaml`，`mode: "direct"` 会让所有规则失效，

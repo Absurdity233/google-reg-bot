@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import random
+import re
 import sys
 import time
 from pathlib import Path
@@ -59,6 +60,8 @@ STEP_SPEC: dict[str, list[list[str]]] = {
     "verify_info": [],
     # 跨设备验证（QR）：死路，必须换身份
     "crossflow": [],
+    # 同设备验证（移动身份）：点 aria-label=Continue 即可
+    "crossflow_device": [],
 }
 
 
@@ -80,7 +83,7 @@ STEP_INPUTS = {
     "code": ['input[name="code"]', "#code", 'input[name="smsUserPin"]'],
 }
 
-TERMINAL_STEPS = ("phone", "verify_info", "crossflow")
+TERMINAL_STEPS = ("phone", "verify_info", "crossflow", "crossflow_device")
 
 
 def detect(page) -> str:
@@ -126,7 +129,9 @@ def detect(page) -> str:
         pass
     if "welcome" in body:
         return "done"
-    from core.flow_signals import is_crossflow, is_email_choice
+    from core.flow_signals import is_crossflow, is_email_choice, is_samedevice_check
+    if is_samedevice_check(url, body):
+        return "crossflow_device"
     if is_crossflow(url, body):
         return "crossflow"
     if is_email_choice(body):
@@ -362,14 +367,24 @@ def fill_step(page, step: str) -> bool:
             sel = ('input[name="Username"]' if page.query_selector('input[name="Username"]')
                    else 'input[name="username"]')
             if not page.query_selector(sel):
-                # B 变体：先点"Create your own Gmail address"
-                for w in ("Create your own Gmail address", "创建您自己的 Gmail 地址"):
-                    loc = page.get_by_role("button", name=w, exact=False)
-                    if loc.count() == 0:
-                        loc = page.get_by_text(w, exact=False)
+                # B 变体：文字在嵌套 span 里，用 text 引擎 + closest 祖先点击
+                try:
+                    loc = page.get_by_text(re.compile(r"own gmail address", re.I))
                     if loc.count() > 0:
-                        loc.first.click()
-                        page.wait_for_timeout(1200)
+                        handle = loc.first.element_handle()
+                        page.evaluate(
+                            """(e) => {
+                                const t = e.closest('a,button,[role=button],[jsname]') || e;
+                                t.click();
+                            }""",
+                            handle,
+                        )
+                except Exception:
+                    pass
+                for _ in range(10):
+                    page.wait_for_timeout(500)
+                    if page.query_selector('input[name="Username"]') or \
+                            page.query_selector('input[name="username"]'):
                         break
                 sel = ('input[name="Username"]' if page.query_selector('input[name="Username"]')
                        else 'input[name="username"]')
@@ -510,6 +525,23 @@ def main() -> int:
                     except Exception:
                         link = ""
                     console.print(f"  跨设备验证链接: [cyan]{link or '(未抽到)'}[/cyan]")
+                elif step == "crossflow_device":
+                    # 移动身份下的同设备验证：按钮只有 aria-label，没有文本
+                    hit = False
+                    for lab in ("Continue", "继续"):
+                        el = page.query_selector(f'[aria-label="{lab}"]')
+                        if el and el.is_visible():
+                            try:
+                                el.click()
+                                page.wait_for_timeout(4000)
+                                hit = True
+                            except Exception:
+                                pass
+                            break
+                    nxt = detect(page)
+                    console.print(
+                        f"  同设备验证 Continue: {'已点击' if hit else '未找到按钮'} → {nxt}"
+                    )
 
     t = Table(title="selector probe", show_header=True)
     t.add_column("step")

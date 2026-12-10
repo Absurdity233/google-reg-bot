@@ -1,5 +1,6 @@
 # ---- secrets & local config ----
 config.yaml
+config.mobile.yaml
 .env
 *.env
 

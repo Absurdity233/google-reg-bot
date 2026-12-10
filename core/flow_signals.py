@@ -24,6 +24,30 @@ _CROSSFLOW_URL = ("crossflowverification", "crossflow")
 
 _LINK_RE = re.compile(r"g\.co/verify/([A-Za-z0-9_\-]{4,})")
 
+# 同一台设备完成验证（移动身份下出现）：不需要第二台手机扫码
+_SAMEDEVICE_URL = ("crossflowverification/samedevice", "samedevice")
+_SAMEDEVICE_BODY = (
+    "use this phone to verify",
+    "do a device check",
+    "用此手机验证",
+    "设备检查",
+)
+
+
+def is_samedevice_check(url: str, body: str) -> bool:
+    """
+    移动身份下 Google 不给 QR，而是要求"在这台设备上完成验证"。
+
+    这是比 QR 好得多的位置：不需要第二台真手机，只需要点掉 Continue
+    （或完成一次设备检查）。实测 URL 为
+    `/lifecycle/steps/signup/crossflowverification/samedevice`。
+    """
+    u = (url or "").lower()
+    b = (body or "").lower()
+    if any(k in u for k in _SAMEDEVICE_URL):
+        return True
+    return any(k in b for k in _SAMEDEVICE_BODY)
+
 
 def is_crossflow(url: str, body: str) -> bool:
     """

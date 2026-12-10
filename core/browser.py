@@ -161,7 +161,12 @@ class BrowserFactory:
 
     # ------------------------------------------------------------------
     def _launch_playwright(self, fp: FingerprintProfile, proxy, profile_dir: Path) -> BrowserSession:
+        # devices 挂在 Playwright 实例上（pw.devices），不在 sync_api 里 —— 别从那里 import
         from playwright.sync_api import sync_playwright
+
+        rt = self.cfg.get("runtime") or {}
+        mobile = bool(rt.get("mobile"))
+        device_name = rt.get("device", "Pixel 7")
 
         pw = sync_playwright().start()
         launch_args = [
@@ -181,20 +186,42 @@ class BrowserFactory:
                 )
             proxy_cfg = {**proxy_cfg, "server": proxy_cfg["server"].replace("https://", "http://")}
 
-        ctx = pw.chromium.launch_persistent_context(
-            user_data_dir=str(profile_dir),
-            headless=self.headless,
-            args=launch_args,
-            proxy=proxy_cfg,
-            locale=fp.locale,
-            timezone_id=fp.timezone,
-            user_agent=fp.ua,
-            viewport={"width": fp.screen_w, "height": fp.avail_h - 90},
-            device_scale_factor=fp.dpr,
-            is_mobile=False,
-            has_touch=False,
-            color_scheme=random.choice(["light", "light", "dark"]),
-        )
+        # 移动模拟：Google 对移动设备给短信验证，对桌面给 QR 跨设备验证。
+        # 这条来自实测（invasion007/AutoSignUp FINDINGS + 自己的真机复现），
+        # 不是猜的 —— 见 README「为什么必须移动身份」。
+        ctx_kwargs: dict = {
+            "user_data_dir": str(profile_dir),
+            "headless": self.headless,
+            "args": launch_args,
+            "proxy": proxy_cfg,
+            "locale": fp.locale,
+            "timezone_id": fp.timezone,
+            "color_scheme": random.choice(["light", "light", "dark"]),
+        }
+        if mobile:
+            desc = dict(pw.devices.get(device_name) or pw.devices["Pixel 7"])
+            # default_browser_type 是 Playwright 用来生成 device 的元数据，
+            # 不是 launch_persistent_context 的参数，传进去会 TypeError
+            desc.pop("default_browser_type", None)
+            # 设备描述符自带 UA / viewport / DPR / is_mobile / has_touch，
+            # 不能再单独传这些键，否则 Playwright 会冲突报错。
+            ctx_kwargs.update(desc)
+            ctx_kwargs["locale"] = fp.locale
+            ctx_kwargs["timezone_id"] = fp.timezone
+            ctx_kwargs["user_data_dir"] = str(profile_dir)
+            ctx_kwargs["headless"] = self.headless
+            ctx_kwargs["args"] = launch_args
+            ctx_kwargs["proxy"] = proxy_cfg
+        else:
+            ctx_kwargs.update({
+                "user_agent": fp.ua,
+                "viewport": {"width": fp.screen_w, "height": fp.avail_h - 90},
+                "device_scale_factor": fp.dpr,
+                "is_mobile": False,
+                "has_touch": False,
+            })
+
+        ctx = pw.chromium.launch_persistent_context(**ctx_kwargs)
         ctx.add_init_script(fp.stealth_js())
         page = ctx.new_page()
 
