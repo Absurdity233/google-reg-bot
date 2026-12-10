@@ -1,0 +1,7 @@
+# 开发依赖：故意不包含 playwright / camoufox。
+# CI 里跑的是不碰浏览器的测试（存储、指纹、代理解析、仿真服务 DOM 契约），
+# 这样可以避免每次 push 都下载 1.3 GB 的浏览器内核。
+pyyaml>=6.0
+requests>=2.31
+rich>=13.0
+pytest>=8.0

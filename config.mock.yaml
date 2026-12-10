@@ -1,0 +1,69 @@
+# ============================================================
+# 仿真配置：target=mock
+# 用 tools/mock_signup.py 提供的本地服务端到端验证流程，
+# 不消耗号码、不触碰真实 Google。跑通后再切回 config.yaml。
+# ============================================================
+
+project: google-reg-bot
+
+runtime:
+  target: mock              # google | mock
+  mock_url: "http://127.0.0.1:8765"
+  concurrency: 2
+  headless: true            # 仿真是本机流量，无头不影响结论
+  engine: camoufox
+  retry_per_account: 2
+  max_steps: 30
+  account_cooldown_s: 1
+
+history:
+  warm: false               # 预热要访问真实站点，仿真环境关掉
+  min_warm_sessions: 0
+  warm_minutes: 0.1
+
+proxy:
+  enabled: false
+  gateway: ""
+  session_template: "sess_{profile_id}"
+  country_pool: ["US"]
+  health_check_url: "https://api.ipify.org?format=json"
+  geo_lookup_url: "http://ip-api.com/json/{ip}?fields=countryCode,timezone,city"
+  max_per_ip_per_day: 10
+
+sms:
+  provider: mock
+  api_key: "mock"
+  service_code: "go"
+  country: 187
+  max_price: 1.0
+  timeout_s: 30
+  poll_interval_s: 1
+  mock_code: "123456"
+
+behavior:
+  typing_min_delay_ms: 12
+  typing_max_delay_ms: 45
+  typo_rate: 0.02
+  pre_submit_pause_ms: [120, 320]
+  pre_field_focus_pause_ms: [70, 180]
+  mouse_paths: true
+  scroll_before_input: true
+  tab_navigation: true
+
+velocity:
+  max_global_per_hour: 100
+  max_global_per_day: 1000
+  jitter_s: [0.5, 1.5]
+
+captcha:
+  strategy: manual
+  solver_endpoint: ""
+  solver_key: ""
+  audio_stt_endpoint: ""
+  max_attempts: 1
+
+storage:
+  db_path: "./data/e2e.db"
+  export_dir: "./data/export"
+  export_format: csv
+  keep_profiles: true

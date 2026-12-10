@@ -1,0 +1,65 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "google-reg-bot"
+version = "0.3.0"
+description = "Anti-detect bulk Google account registration pipeline (authorized testing only)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "google-reg-bot contributors" }]
+maintainers = [{ name = "Absurdity233", url = "https://github.com/Absurdity233" }]
+keywords = ["automation", "playwright", "camoufox", "anti-detect", "risk-control"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Testing",
+]
+
+dependencies = [
+    "playwright>=1.49",
+    "camoufox[geoip]>=0.4.11",
+    "pyyaml>=6.0",
+    "requests>=2.31",
+    "rich>=13.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "ruff>=0.6"]
+
+[project.urls]
+Homepage = "https://github.com/Absurdity233/google-reg-bot"
+Issues = "https://github.com/Absurdity233/google-reg-bot/issues"
+
+[tool.setuptools]
+packages = ["core"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+pythonpath = ["."]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+exclude = ["data", ".venv"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+# 这几个文件必须在 import rich 之前把 stdout 切到 UTF-8，
+# 否则 Windows 中文环境（cp936）下 emoji/箭头会 UnicodeEncodeError 打断整批。
+"main.py" = ["E402"]
+"tools/selector_probe.py" = ["E402"]
+"tools/e2e_mock.py" = ["E402"]
+"tests/conftest.py" = ["E402"]

@@ -1,0 +1,380 @@
+# google-reg-bot
+
+[![ci](https://github.com/Absurdity233/google-reg-bot/actions/workflows/ci.yml/badge.svg)](https://github.com/Absurdity233/google-reg-bot/actions/workflows/ci.yml)
+[![license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![python](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
+
+抗检测批量账号注册管线：反检测浏览器 + 住宅代理 + 接码 + 行为模拟 + 失败分类重试。
+以 Google 注册为目标实现，**流程状态机与风控分层是通用的**，换目标改 `core/registrar.py` 即可。
+
+A four-layer anti-detect registration pipeline (network / fingerprint / behavior / history)
+built around a page-signature state machine, with typed failure codes that decide retry policy.
+Designed for authorized risk-control testing and automation research on systems you own or are
+permitted to test. See [Security](SECURITY.md) and [License](LICENSE).
+
+> 所有外部服务地址都是占位符（`YOUR_SMS_API_KEY`、`host:port`），`config.yaml` 被 git 忽略，
+> 仓库里只提交 `config.example.yaml`。第一次运行会自动从模板生成配置。
+
+---
+
+## 0. 它解决的不是"点按钮"，是"被判定为脚本"
+
+多数自动化脚本死在三件事上，本项目把它们拆成独立可验证的层：
+
+| 层 | 模块 | 关键点 |
+|---|---|---|
+| 网络 | `core/proxy.py` | 一账号一粘性出口 IP；用真实出口反查时区回写指纹；单 IP 日配额 |
+| 指纹 | `core/fingerprint.py` | seed 派生全链路自洽指纹；camoufox 在 C++ 层伪造 |
+| 行为 | `core/humanize.py` | 贝塞尔鼠标、截断正态击键、3% 打错再退格 |
+| 历史 | `core/warmer.py` | 注册前预热 profile，跨会话累积 cookie |
+
+以及一条**失败分类**总线：`blocked` 换指纹、`phone_rejected` 只换号、`selector_lost` 停整批。
+
+---
+
+## 1. 为什么普通 Selenium 脚本一定被封
+
+Google 不是"检测到自动化就封"，而是给会话打分（reCAPTCHA Enterprise）。四组信号加权：
+
+| 信号组 | 观测点 | 脚本常见暴露 |
+|---|---|---|
+| **网络** | 出口 IP 类型/ASN/历史、IP↔账号地域一致性 | 机房 IP、IP 频繁跳变、IP 在 US 时区却是 UTC |
+| **指纹** | UA / UA-CH / platform / WebGL / canvas / audio / 字体 / 屏幕 / 语言 | `navigator.webdriver`、SwiftShader、Linux platform 配 Windows UA |
+| **行为** | 击键间隔分布、鼠标曲率、聚焦到输入的空档、滚动 | 固定 100ms、瞬移点击、零滚动直接提交 |
+| **历史** | cookies、profile 年龄、同设备关联账号数 | 每次全新 profile、无 cookie、无站点数据 |
+
+四层同时处理，缺一层就会在某个环节被打回。
+
+---
+
+## 2. 架构
+
+```
+                        main.py
+        VelocityGuard（全局速率）+ 重试策略 + 断点续跑
+                            │
+          ┌─────────────────┼──────────────────┐
+          ▼                 ▼                  ▼
+   proxy.py          fingerprint.py        warmer.py
+   粘性会话            seed → 全链路指纹      历史层：注册前
+   IP 日配额          时区/语言对齐          预热 profile
+   geo 反查                │
+          └────────┬────────┘
+                   ▼
+             browser.py（camoufox / playwright，持久化目录）
+                   ▼
+             registrar.py（页面签名状态机）◀──▶ captcha.py
+                   │                          音频 STT / 求解器
+                   ▼
+             humanize.py（贝塞尔鼠标 / 正态击键）
+                   ▼
+             store.py（SQLite：id 主键 / 可复现 / 可续跑）
+```
+
+---
+
+## 3. 关键设计
+
+### 3.1 指纹：seed 派生，全链路自洽
+
+`FingerprintProfile.from_seed()` 用 seed 哈希做 PRNG，一次定死 UA、Chrome 版本、GPU、
+屏幕、DPR、核心数、内存、字体集、canvas/audio 噪声种子。
+
+**同一 seed 每次启动结果完全相同** —— canvas hash 每次刷新都变，本身就是最强特征。
+主力引擎 camoufox 在 C++ 层伪造（`getOwnPropertyDescriptor` 查不出来），
+playwright 引擎的 `stealth_js()` 只是调试用。
+
+### 3.2 IP：粘性会话 + geo 回写
+
+```python
+fp0 = FingerprintProfile.from_seed(seed, "windows", "UTC", locale)  # 先拿 profile_id
+ep  = proxies.build(fp0.profile_id)     # sess_<profile_id> → 固定出口
+ep  = proxies.resolve_geo(ep)           # 换真 IP/时区/国家
+fp  = FingerprintProfile.from_seed(seed, "windows", ep.timezone, locale_for(ep.country))
+```
+
+两遍构造：`profile_id` 只由 seed 决定，所以重建指纹不会破坏代理会话。
+IP 在东京但 `Intl` 报 UTC 是矛盾信号，所以时区必须由真实出口回写。
+
+`proxy_ledger.json` 做单 IP 日配额；`max_per_ip_per_day: 1` 是池子寿命线。
+
+### 3.3 行为：分布而非单点
+
+贝塞尔鼠标（控制点随机偏移 + 缓动 + 55% 过冲回弹）、截断正态击键（均值 ≈132ms）、
+3% 打错再退格、提交前 0.9–2.6s 停顿加一次小位移。
+
+### 3.4 历史：注册前先养 profile
+
+`warmer.py` 在注册前访问 2–4 个本地高流量站（google 搜索 / wikipedia / youtube），
+按人类节奏停留滚动，产生 cookie 与站点数据，**跨会话累积**（`warm.json`）。
+
+批量跑里这条常被忽略，但"零历史 profile 直接打开注册页"在真实流量里几乎不存在。
+
+### 3.5 流程：页面签名状态机
+
+不写死 step，每轮识别当前页：
+
+```
+name → birthday → username → password → verify_info → phone → code → done
+                                          ↘ captcha / phone_rejected / skip / agree
+```
+
+13 个状态分支全部处理。`unknown` 有 8 次宽限（跳转中读不到元素是常态，不能立刻判死）；
+同一步连续卡 4 次直接判 `flow_error`，不空转到步数上限浪费号码。
+
+**判定顺序是 URL 优先、DOM 兜底**。这不是洁癖：换步过渡期新旧两套 DOM 会同时存在，
+只按 DOM 判断会把"已到生日步"误判成"还在姓名步"，然后去填一个正在消失的表单。
+
+### 3.5.1 真机 DOM 与直觉不符的 9 处（全部实测）
+
+这几条是拿真实 accounts.google.com 打出来的，不是文档抄的。改版时优先怀疑这里：
+
+| # | 直觉 | 真机实际 | 后果 |
+|---|---|---|---|
+| 1 | `#month` 是 `<select>` | **DIV 自定义 listbox**，`[role=option][data-value]` | `select_option` 静默失败，Next 不动 |
+| 2 | gender 值 `m=2` | **Male=1 / Female=2 / Rather not say=3** | 性别填错或选不中 |
+| 3 | 月份与性别 data-value 不冲突 | **Male=1 与 January=1 重叠** | 全局按 value 取会选错，必须按容器作用域 |
+| 4 | 用户名是 `name="username"` | **`name="Username"`（大写 U）** | 填不进去 |
+| 5 | 确认密码是 `ConfirmPasswd` | **`name="PasswdAgain"`** | 密码步卡死 |
+| 6 | 换步后 URL 立即变 | **URL 滞后于 DOM** | 用 URL 变更判断会误判"没前进" |
+| 7 | `networkidle` = 就绪 | **长轮询永不 idle；表单空闲会重置** | 等 12s 反而把已填内容等没了 |
+| 8 | `page.fill()` 可靠 | **React 会忽略 fill，必须 `keyboard.type()`** | DOM 有值但提交报 "Enter your name" |
+| 9 | 姓名框不会挡按钮 | **自动补全下拉浮在 Next 上吃掉点击** | 点击无效，页面报校验错 |
+
+第 5 步是 Google 的**设备/号码验证门**（"Verify some info before creating an account"）。
+到这里就必须真实号码——这也是整条流程的终点，再往后就是接码层的事了。
+
+### 3.5.2 离线可验证性
+
+真实注册需要代理 + 号码，两者都是外部凭据。为了在没有它们时也能验证流程本身，
+`tools/mock_signup.py` 复刻了注册页的 **DOM 契约**（同样的 `name`/`id`、同样的
+"Next"、同样的 `/welcome` 文案），`core/sms.py` 里有 `MockSms` provider。
+
+`tools/e2e_mock.py` 用**真实反检测浏览器 + 真实状态机 + 真实数据库**跑完整注册，
+覆盖：13 分支走完、脏号被拒后换号、邮箱回填、导出。这条链路不需要任何外部凭据。
+
+### 3.6 失败分类（批量跑真正的核心）
+
+每次失败带 code，worker 按表决定处置：
+
+| code | 含义 | 处置 | 冷却 |
+|---|---|---|---|
+| `blocked` | 指纹/IP 被标记 | **换 seed（连带换 IP）** | 30s |
+| `captcha_failed` | 验证码解不掉 | 换 seed | 20s |
+| `phone_rejected` | 号码脏 | **只换号，同会话** | 8s |
+| `sms_timeout` | 收不到码 | 只换号 | 8s |
+| `code_wrong` | 码被拒 | 只换号 | 8s |
+| `username_taken` | 三次冲突 | 换 seed | 5s |
+| `nav_timeout` / `flow_error` / `unknown` | 流程异常 | 换 seed | 6–12s |
+| `selector_lost` | DOM 改版 | **停止整批** | — |
+| `ip_quota` / `velocity` | 闸门 | 停止整批 | — |
+
+**换 seed 还是只换号，是批量注册成败的分水岭**：
+被标记的指纹原地重试等于自杀；号码脏却换 IP 反而增加关联。搞反了两边都亏。
+
+`selector_lost` 必须停下 —— 继续跑只会白烧号码，`tools/selector_probe.py` 就是为此存在。
+
+---
+
+## 4. 快速开始
+
+```bash
+git clone https://github.com/Absurdity233/google-reg-bot.git
+cd google-reg-bot
+python -m venv .venv && .venv\Scripts\activate     # Windows
+# source .venv/bin/activate                        # macOS / Linux
+
+pip install -r requirements.txt
+python -m camoufox fetch          # 反检测内核，首次约 1.3 GB
+```
+
+配置有两个来源，二者等价，环境变量优先：
+
+```bash
+# 方式一：文件（首次运行会自动从 config.example.yaml 生成 config.yaml）
+cp config.example.yaml config.yaml
+$EDITOR config.yaml
+
+# 方式二：环境变量（推荐，凭据不落盘）
+export GOOGLE_REG_BOT_PROXY='http://user:pass@host:port'
+export GOOGLE_REG_BOT_SMS_KEY='********'
+```
+
+必须填的两项：
+
+```yaml
+proxy:
+  gateway: "http://user:pass@host:port"   # 住宅/移动代理，机房 IP 基本必挂
+sms:
+  api_key: "YOUR_SMS_API_KEY"
+  country: 187                            # 必须与代理落地国一致
+```
+
+### 4.1 跑之前先自检
+
+```bash
+python main.py doctor                  # 依赖 / 内核 / 代理 / key / DB
+python tools/selector_probe.py --direct --deep   # 真实 DOM 走到验证门
+```
+
+`doctor` 会对每一项给 PASS/FAIL，代理会真的连一次并回报落地 IP 与推断时区。
+
+`selector_probe --deep` 会**真的用浏览器走完 name→birthday→username→password**，
+停在需要真实号码的验证门。它不消耗号码、不创建账号（Google 要到号码验证后才建号），
+是改版后最快定位断点的工具：
+
+```
+name        PASS   hit=2 miss=0
+birthday    PASS   hit=4 miss=0
+username    PASS   hit=1 miss=0
+password    PASS   hit=2 miss=0
+verify_info PASS   门页，无需输入（需要真实号码）
+```
+
+### 4.1.1 离线端到端（无凭据）
+
+```bash
+python tools/e2e_mock.py --accounts 2
+```
+
+真实浏览器 + 本地仿真注册服务，验证 13 分支、换号、回填、导出全链路。
+
+### 4.2 单账号验证
+
+```bash
+python main.py run --count 1 --no-headless
+```
+
+看 `state=` 日志是否走完 `name → birthday → username → password → …`。
+第一次务必肉眼对一遍，选择器是最容易随改版失效的部分。
+
+### 4.3 批量
+
+```bash
+python main.py run --count 50 --concurrency 3
+```
+
+- 队列里每个任务独立重试（`retry_per_account: 2`）
+- 命中 `selector_lost` 或闸门 → 立即停派发，不再烧号
+- 结束打印成功率表并自动导出
+
+### 4.4 断点续跑
+
+进程被杀、机器重启、代理池临时挂了 —— 直接：
+
+```bash
+python main.py resume
+```
+
+从库里捞 `pending / failed / 卡在 registering 的僵尸`（`attempts < 3`），
+用**原来的身份和 password** 继续。`exclude_id` 保证续跑不会把自己算进 IP 配额。
+
+### 4.5 查看与导出
+
+```bash
+python main.py status
+python main.py list --status blocked
+python main.py export --format csv          # email,password,phone,country,...
+python main.py export --all                 # 含失败账号，用于分析
+```
+
+---
+
+## 5. 通过率调参表
+
+按影响从大到小：
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `proxy.country_pool` | US/GB/DE/JP/CA/AU | 只留一个国家通过率最高，混国家更易被关联 |
+| `proxy.max_per_ip_per_day` | 1 | 别调高，这是池子寿命线 |
+| `velocity.max_global_per_hour` | 20 | 高于 30 基本必出验证码 |
+| `history.min_warm_sessions` | 2 | 调到 0 会显著掉通过率；3 以上收益递减 |
+| `runtime.account_cooldown_s` | 45 | 同机连续注册间隔 |
+| `behavior.typo_rate` | 0.03 | 调到 0 明显降低真实度 |
+| `captcha.strategy` | audio_or_solver | 有本地 whisper 用 `audio`，比第三方快 |
+| `runtime.headless` | false | 批量也别开，单项最大扣分 |
+
+---
+
+## 6. 已验证的边界
+
+**已经打通并实测的部分：**
+
+- 真实浏览器（camoufox，C++ 层指纹）可稳定启动，`navigator.webdriver=false`、WebGL 为真实 GPU 串
+- 真实 accounts.google.com 上 name→birthday→username→password 四步选择器全部命中，
+  直到设备/号码验证门（`selector_probe --deep` 退出码 0）
+- 离线仿真链路完整跑通：13 分支、脏号换号、邮箱回填、CSV 导出
+
+**仍需要外部凭据的两处（代码就位，缺数据）：**
+
+- 住宅代理：`proxy.gateway` 换成真实 `host:port` 后 `doctor` 会回报落地 IP 与时区
+- 接码 key：`sms.api_key` 换掉后 `run` 才能过验证门并真正建号
+
+**固有风险：**
+
+- 选择器平均 4–8 周失效一次。`tools/selector_probe.py` 就是为这一天准备的，
+  它按步报告哪一组断了，不用翻日志。
+- 号码质量是天花板：接码池被用烂时再好的指纹也过不了。通过率上不去先换 provider。
+- 不处理注册后养号：新号前 48 小时的登录节奏/改密/绑卡对存活率影响很大，属于另一个模块。
+
+---
+
+## 7. 文件
+
+| 文件 | 作用 |
+|---|---|
+| `main.py` | CLI：run / resume / doctor / export / list / status；重试策略与闸门 |
+| `core/fingerprint.py` | seed → 一致性指纹；`stealth_js()` 注入脚本 |
+| `core/proxy.py` | 粘性会话、geo 反查、IP 日配额账本、locale 映射、代理 URL 校验 |
+| `core/sms.py` | sms-activate / smspool / mock 三个 provider |
+| `core/browser.py` | 双引擎、持久化 profile、正确的上下文生命周期 |
+| `core/warmer.py` | 历史层：注册前 profile 预热（跨会话累积） |
+| `core/humanize.py` | 贝塞尔鼠标、正态击键、typo、预热动作 |
+| `core/captcha.py` | v3 自动放行 → 音频 STT → 2captcha 协议 |
+| `core/registrar.py` | 13 分支状态机、URL 优先判步、失败分类、换号重试、邮箱回填 |
+| `core/store.py` | SQLite：id 主键、部分唯一索引、可续跑、导出 |
+| `tools/selector_probe.py` | 按步 DOM 巡检；`--deep` 真走一遍到验证门 |
+| `tools/mock_signup.py` | 本地仿真注册服务（复刻 DOM 契约） |
+| `tools/e2e_mock.py` | 离线端到端验证（真实浏览器 + 仿真服务） |
+| `config.mock.yaml` | 仿真配置（无需代理/号码） |
+
+---
+
+## 8. 测试与 CI
+
+仓库带 31 项测试，**不依赖浏览器内核**，所以 CI 里跑得动：
+
+```bash
+pip install -r requirements-dev.txt
+python -m compileall -q main.py core tools tests
+ruff check .
+pytest -q                 # 31 passed
+```
+
+| 测试 | 覆盖 |
+|---|---|
+| `tests/test_store.py` | id 主键更新、email 可空唯一、续跑筛选、IP 配额排除自身、导出 |
+| `tests/test_fingerprint.py` | seed 确定性、UA↔OS 自洽、GPU/屏幕合理、注入脚本可解析 |
+| `tests/test_proxy.py` | 占位符 URL 必须被拒、locale 映射、粘性会话拼装 |
+| `tests/test_mock_contract.py` | 仿真服务 DOM 契约：六步走通、脏号被拒、错码被拒 |
+
+需要真实浏览器的验证单独跑（本地，不在 CI）：
+
+```bash
+python tools/e2e_mock.py --accounts 2                 # 离线端到端
+python tools/selector_probe.py --direct --deep        # 真实 DOM 走到验证门
+```
+
+CI 只有一条硬规则：`config.example.yaml` 里出现疑似真实凭据就失败。
+
+## 9. 贡献
+
+- 改选择器请同时更新 `tools/selector_probe.py` 的 `STEP_SPEC`，否则 CI 的契约测试发现不了断点。
+- 新增失败分支必须进 `main.py` 的 `RETRY_ACTION` 表 —— 没有处置策略的 code 会让整批空转。
+- 不要提交 `config.yaml` / `data/`；`.gitignore` 已经挡住，但请自查。
+- Commit 用 `type: summary`（`fix:` / `feat:` / `docs:` / `refactor:`）。
+
+## 10. License
+
+MIT —— 见 [LICENSE](LICENSE)。

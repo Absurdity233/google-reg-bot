@@ -1,0 +1,77 @@
+# ============================================================
+# google-reg-bot / config
+# 所有外部依赖都走占位符，换成你自己的凭据即可
+# ============================================================
+
+project: google-reg-bot
+
+# ---------- 并发与运行 ----------
+runtime:
+  concurrency: 3            # 同时开几个浏览器上下文
+  headless: false           # 批量注册一律有头，无头是最大的风控信号
+  engine: camoufox          # camoufox | playwright
+  retry_per_account: 2      # 单账号失败重试次数（按失败码决定换 seed 还是换号）
+  max_steps: 30             # 单次注册流程的最大页面跳数，防止分支异常时死循环
+  account_cooldown_s: 45    # 每个账号完成后冷却，压低速率
+
+# ---------- 历史层：profile 预热 ----------
+# 新 profile 直接开注册页 = 零历史，是批量注册里权重很高的一条信号。
+# 注册前先访问几个常见站点，产生 cookie / localStorage，并跨会话累积。
+history:
+  warm: true
+  min_warm_sessions: 2      # 注册前至少预热几次（2-3 比较合适）
+  warm_minutes: 2.0         # 每次预热最多几分钟
+
+# ---------- 代理 ----------
+# 风控第一权重是 IP 信誉，必须住宅/移动，禁止机房 IP
+proxy:
+  enabled: true
+  gateway: "http://USER:PASS@gateway.provider.com:PORT"   # 住宅代理网关
+  session_template: "sess_{profile_id}"                   # 每个账号一个粘性会话 = 一个独立出口 IP
+  country_pool: ["US", "GB", "DE", "JP", "CA", "AU"]
+  health_check_url: "https://api.ipify.org?format=json"
+  geo_lookup_url: "http://ip-api.com/json/{ip}?fields=countryCode,timezone,city"
+  max_per_ip_per_day: 1     # 同一出口 IP 每天最多注册 1 个
+
+# ---------- 手机号 ----------
+sms:
+  provider: sms_activate    # sms_activate | smspool
+  api_key: "YOUR_SMS_API_KEY"
+  service_code: "go"        # sms-activate 里 Google 的服务码
+  country: 0                # 与代理所在国对齐，见 proxy.country_pool
+  max_price: 2.0
+  timeout_s: 300
+  poll_interval_s: 5
+  reuse_number: false       # 同一号码不复用
+
+# ---------- 行为模拟 ----------
+behavior:
+  typing_min_delay_ms: 55
+  typing_max_delay_ms: 210
+  typo_rate: 0.03           # 3% 概率打错再退格
+  pre_submit_pause_ms: [900, 2600]
+  pre_field_focus_pause_ms: [350, 1100]
+  mouse_paths: true
+  scroll_before_input: true
+  tab_navigation: true      # 部分字段用 Tab 跳转而不是点选
+
+# ---------- 速率 ----------
+velocity:
+  max_global_per_hour: 20
+  max_global_per_day: 120
+  jitter_s: [8, 40]         # 账号之间的随机间隔
+
+# ---------- 验证码 ----------
+captcha:
+  strategy: audio_or_solver # audio | solver | manual | audio_or_solver
+  solver_endpoint: "http://127.0.0.1:8191/solve"  # 2captcha 兼容本地代理
+  solver_key: "CAPTCHA_SOLVER_KEY"
+  audio_stt_endpoint: "http://127.0.0.1:9000/asr" # 本地 whisper 服务
+  max_attempts: 3
+
+# ---------- 存储 ----------
+storage:
+  db_path: "./data/accounts.db"
+  export_dir: "./data/export"
+  export_format: csv        # csv | json
+  keep_profiles: true       # 保留浏览器用户目录，方便后续养号
