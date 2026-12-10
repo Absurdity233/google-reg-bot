@@ -116,6 +116,25 @@ class BrowserFactory:
             os=[fp.os_family if fp.os_family == "windows" else fp.os_family],
             block_webrtc=True,
         )
+
+        # DNS over HTTPS：本机解析器被污染时（accounts.google.com 解析到非 Google 段），
+        # 浏览器会连到一个根本不存在的地址然后 45s 超时。开启 DoH 后由浏览器自己
+        # 用 HTTPS 解析，绕开系统 DNS。只在 network.doh=true 时生效，默认不动。
+        net = self.cfg.get("network") or {}
+        if net.get("doh"):
+            uri = net.get("doh_uri", "https://cloudflare-dns.com/dns-query")
+            mode = int(net.get("doh_mode", 3))
+            prefs = {
+                "network.trr.mode": mode,               # 3 = 只用 DoH
+                "network.trr.uri": uri,
+                "network.trr.custom_uri": uri,
+                "network.trr.bootstrapAddress": net.get("doh_bootstrap", "1.1.1.1"),
+                "network.trr.confirmationNS": "skip",
+            }
+            if net.get("disable_ipv6", True):
+                # 本机 IPv6 不通时，浏览器会先试 AAAA 再回落，白等一个超时
+                prefs["network.dns.disableIPv6"] = True
+            kwargs["firefox_user_prefs"] = prefs
         # 不开 disable_coop：它会打印 LeakWarning —— 关掉 COOP 本身是可被高级 WAF
         # 识别的特征，对 Google 注册没有任何收益。
         # 也不传 screen=dict：camoufox 的 screen 要 Screen 边界对象，

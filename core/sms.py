@@ -15,6 +15,8 @@ Google 注册的号码校验有几条硬规则，选号策略必须跟着变：
 
 from __future__ import annotations
 
+import sqlite3
+import threading
 import time
 from dataclasses import dataclass
 from typing import Optional
@@ -181,15 +183,324 @@ class MockSms(BaseSmsProvider):
         pass
 
 
+class FiveSim(BaseSmsProvider):
+    """
+    5sim.net —— 号码质量通常好于 sms-activate，价格略高。
+    认证用 Bearer token，不需要 country id 而用国家名（usa/russia/england…）。
+    """
+
+    name = "5sim"
+    BASE = "https://5sim.net/v1"
+
+    def _headers(self) -> dict:
+        return {"Authorization": f"Bearer {self.api_key}", "Accept": "application/json"}
+
+    def _country(self) -> str:
+        return self.cfg.get("five_sim_country", "usa")
+
+    def _product(self) -> str:
+        return self.cfg.get("five_sim_product", "google")
+
+    def request_number(self, country: int, service: str) -> Activation:
+        r = requests.get(
+            f"{self.BASE}/user/buy/activation/{self._country()}/any/{self._product()}",
+            headers=self._headers(),
+            timeout=30,
+        )
+        if r.status_code != 200:
+            raise SmsError(f"5sim 取号失败 {r.status_code}: {r.text[:120]}")
+        data = r.json()
+        phone = str(data.get("phone", ""))
+        if not phone:
+            raise SmsError(f"5sim 返回无号码: {data}")
+        return Activation(
+            activation_id=str(data.get("id")), phone="+" + phone.lstrip("+"), provider=self.name
+        )
+
+    def poll_code(self, act: Activation) -> Optional[str]:
+        r = requests.get(
+            f"{self.BASE}/user/check/{act.activation_id}", headers=self._headers(), timeout=25
+        )
+        if r.status_code != 200:
+            return None
+        sms = (r.json() or {}).get("sms") or []
+        if sms:
+            return str(sms[-1].get("code") or "").strip() or None
+        return None
+
+    def finish(self, act: Activation) -> None:
+        requests.get(
+            f"{self.BASE}/user/finish/{act.activation_id}", headers=self._headers(), timeout=20
+        )
+
+    def cancel(self, act: Activation) -> None:
+        requests.get(
+            f"{self.BASE}/user/cancel/{act.activation_id}", headers=self._headers(), timeout=20
+        )
+
+
+class SmsMan(BaseSmsProvider):
+    """sms-man.com —— 号码池偏欧洲，价格低，适合作为第三顺位补充"""
+
+    name = "sms_man"
+    BASE = "https://api.sms-man.com/control"
+
+    def _country_id(self) -> str:
+        return str(self.cfg.get("sms_man_country_id", "0"))
+
+    def _app_id(self) -> str:
+        return str(self.cfg.get("sms_man_app_id", "12"))   # 12 = Google
+
+    def request_number(self, country: int, service: str) -> Activation:
+        r = requests.post(
+            f"{self.BASE}/get-number",
+            data={
+                "token": self.api_key,
+                "country_id": self._country_id(),
+                "application_id": self._app_id(),
+            },
+            timeout=30,
+        ).json()
+        if "number" not in r:
+            raise SmsError(f"sms-man 取号失败: {r}")
+        return Activation(
+            activation_id=str(r.get("request_id")),
+            phone="+" + str(r["number"]).lstrip("+"),
+            provider=self.name,
+        )
+
+    def poll_code(self, act: Activation) -> Optional[str]:
+        r = requests.get(
+            f"{self.BASE}/get-sms",
+            params={"token": self.api_key, "request_id": act.activation_id},
+            timeout=25,
+        ).json()
+        code = r.get("sms_code") or r.get("code")
+        return str(code).strip() if code and str(code) not in ("0", "None", "") else None
+
+    def finish(self, act: Activation) -> None:
+        requests.get(
+            f"{self.BASE}/set-status",
+            params={"token": self.api_key, "request_id": act.activation_id, "status": "ready"},
+            timeout=20,
+        )
+
+    def cancel(self, act: Activation) -> None:
+        requests.get(
+            f"{self.BASE}/set-status",
+            params={"token": self.api_key, "request_id": act.activation_id, "status": "cancel"},
+            timeout=20,
+        )
+
+
+# --------------------------------------------------------------------------
+# 号码段质量账本
+# --------------------------------------------------------------------------
+class NumberLedger:
+    """
+    按号段记成功率。
+
+    接码平台里真正决定成败的不是"能不能拿到号"，而是**这个号段还能不能过**。
+    同一批虚拟运营商号码被刷了几万次之后，Google 直接回 "used too many times"，
+    和你的指纹、代理一点关系都没有。
+
+    所以每次号码用完都记一笔：命中次数、成功次数、连续失败次数。
+    连续失败到阈值的段进黑名单，取号时直接 cancel 换号，不浪费一次提交。
+    """
+
+    def __init__(self, db_path: str = ""):
+        self.path = db_path or ":memory:"
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(self.path, check_same_thread=False, timeout=30)
+        self._conn.execute("""
+            CREATE TABLE IF NOT EXISTS sms_prefixes (
+                prefix    TEXT PRIMARY KEY,
+                attempts  INTEGER DEFAULT 0,
+                ok        INTEGER DEFAULT 0,
+                streak_fail INTEGER DEFAULT 0,
+                last_used TEXT
+            )
+        """)
+        self._conn.commit()
+
+    @staticmethod
+    def prefix_of(phone: str) -> str:
+        digits = "".join(ch for ch in phone if ch.isdigit())
+        return digits[:5] or "0"
+
+    def is_blacklisted(self, phone: str, max_streak: int = 3) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT streak_fail FROM sms_prefixes WHERE prefix=?", (self.prefix_of(phone),)
+            ).fetchone()
+        return bool(row) and int(row[0]) >= max_streak
+
+    def score(self, phone: str) -> float:
+        """返回成功率；无记录按 0.5 处理，避免新品段永远排不上"""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT attempts, ok FROM sms_prefixes WHERE prefix=?", (self.prefix_of(phone),)
+            ).fetchone()
+        if not row or not row[0]:
+            return 0.5
+        return float(row[1]) / float(row[0])
+
+    def record(self, phone: str, success: bool) -> None:
+        p = self.prefix_of(phone)
+        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO sms_prefixes(prefix, attempts, ok, streak_fail, last_used) "
+                "VALUES (?,?,?,?,?) ON CONFLICT(prefix) DO UPDATE SET "
+                "attempts=attempts+1, ok=ok+?, "
+                "streak_fail=CASE WHEN ? THEN 0 ELSE streak_fail+1 END, last_used=?",
+                (p, 1, 1 if success else 0, 0 if success else 1, now,
+                 1 if success else 0, 1 if success else 0, now),
+            )
+            self._conn.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+
+    def top(self, limit: int = 10) -> list[dict]:
+        """按尝试次数排序，用来判断哪家平台的号段在被消耗"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT prefix, attempts, ok, streak_fail, last_used FROM sms_prefixes "
+                "ORDER BY attempts DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [
+            {
+                "prefix": r[0], "attempts": int(r[1]), "ok": int(r[2]),
+                "rate": (float(r[2]) / r[1]) if r[1] else 0.0,
+                "streak_fail": int(r[3]), "last_used": r[4],
+            }
+            for r in rows
+        ]
+
+
+# --------------------------------------------------------------------------
+# 路由
+# --------------------------------------------------------------------------
+class SmsRouter(BaseSmsProvider):
+    """
+    多平台轮询 + 号段黑名单。
+
+    取号顺序不是"随机挑一个"：
+      1. 按 config 里的 providers 顺序问价/取号
+      2. 拿到号先查账本，命中黑名单直接 cancel，换下一个
+      3. 一次注册内最多试 max_providers 次，避免在死号池上无限重试
+
+    声音最大的收益来自第 2 步：脏段在提交前就被丢掉，不会浪费一次 Google 校验。
+    """
+
+    name = "router"
+
+    def __init__(self, cfg: dict, db_path: str = ""):
+        super().__init__(cfg)
+        self.ledger = NumberLedger(db_path)
+        self._pool: dict[str, BaseSmsProvider] = {}
+        self._order: list[str] = []
+
+        wanted = cfg.get("providers") or [cfg.get("provider", "sms_activate")]
+        for name in wanted:
+            sub = dict(cfg)
+            sub["provider"] = name
+            try:
+                self._pool[name] = make_provider(sub)
+                self._order.append(name)
+            except SmsError:
+                continue
+        if not self._order:
+            raise SmsError("没有可用的接码 provider")
+
+        self.max_tries = int(cfg.get("max_provider_tries", 3))
+        self.max_streak = int(cfg.get("blacklist_streak", 3))
+
+    # ------------------------------------------------------------------
+    def request_number(self, country: int, service: str) -> Activation:
+        last_exc: Optional[Exception] = None
+        tries = 0
+        for name in self._order:
+            if tries >= self.max_tries:
+                break
+            prov = self._pool[name]
+            for _attempt in range(2):
+                tries += 1
+                try:
+                    act = prov.request_number(country, service)
+                except SmsError as exc:
+                    last_exc = exc
+                    break
+
+                if self.ledger.is_blacklisted(act.phone, self.max_streak):
+                    try:
+                        prov.cancel(act)
+                    except Exception:
+                        pass
+                    last_exc = SmsError(f"{name} 返回黑名单号段 {act.phone}")
+                    continue
+                return act
+        raise SmsError(f"所有 provider 都取号失败: {last_exc}")
+
+    def _owner(self, act: Activation) -> BaseSmsProvider:
+        return self._pool.get(act.provider, next(iter(self._pool.values())))
+
+    def poll_code(self, act: Activation) -> Optional[str]:
+        return self._owner(act).poll_code(act)
+
+    def finish(self, act: Activation) -> None:
+        self._owner(act).finish(act)
+        self.ledger.record(act.phone, True)
+
+    def cancel(self, act: Activation) -> None:
+        self._owner(act).cancel(act)
+        self.ledger.record(act.phone, False)
+
+    def record_outcome(self, act: Activation, ok: bool) -> None:
+        """注册结果回写：码错了也算这个号段的一次失败"""
+        self.ledger.record(act.phone, ok)
+
+
 def make_provider(cfg: dict) -> BaseSmsProvider:
     name = cfg.get("provider", "sms_activate")
     if name == "sms_activate":
         return SmsActivate(cfg)
     if name == "smspool":
         return Smspool(cfg)
+    if name == "5sim":
+        return FiveSim(cfg)
+    if name == "sms_man":
+        return SmsMan(cfg)
     if name == "mock":
         return MockSms(cfg)
+    if name == "router":
+        return SmsRouter(cfg, cfg.get("_db_path", ""))
     raise SmsError(f"未知 provider: {name}")
+
+
+def build_provider(cfg: dict, db_path: str = "") -> BaseSmsProvider:
+    """
+    对外入口：默认把任何 provider 包进 router。
+
+    即使只配了一家平台也包一层 —— 这样号码段账本始终生效，
+    脏段会在提交前被拦下来，而不是每次都要 Google 拒一次才知道。
+    """
+    sub = dict(cfg)
+    sub["_db_path"] = db_path
+    if sub.get("provider") == "mock":
+        return MockSms(sub)          # 仿真链路不需要账本，保持行为确定
+    if sub.get("provider") == "router" or sub.get("providers"):
+        sub["provider"] = "router"
+        return SmsRouter(sub, db_path)
+    sub.setdefault("providers", [sub.get("provider", "sms_activate")])
+    sub["provider"] = "router"
+    return SmsRouter(sub, db_path)
 
 
 # 国别代码映射（sms-activate 用的数字 id）

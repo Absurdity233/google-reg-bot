@@ -15,6 +15,7 @@ runtime:
   retry_per_account: 2
   max_steps: 30
   account_cooldown_s: 1
+  crossflow_wait_s: 0        # >0 = 遇到 QR 跨设备验证时等操作者用手机点一次（人工协助）
 
 history:
   warm: false               # 预热要访问真实站点，仿真环境关掉

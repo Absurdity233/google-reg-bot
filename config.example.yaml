@@ -13,6 +13,7 @@ runtime:
   retry_per_account: 2      # 单账号失败重试次数（按失败码决定换 seed 还是换号）
   max_steps: 30             # 单次注册流程的最大页面跳数，防止分支异常时死循环
   account_cooldown_s: 45    # 每个账号完成后冷却，压低速率
+  crossflow_wait_s: 0        # >0 = 遇到 QR 跨设备验证时等操作者用手机点一次（人工协助）
 
 # ---------- 历史层：profile 预热 ----------
 # 新 profile 直接开注册页 = 零历史，是批量注册里权重很高的一条信号。

@@ -47,6 +47,8 @@ CREATE TABLE IF NOT EXISTS accounts (
     attempts      INTEGER DEFAULT 0,
     engine        TEXT DEFAULT '',
     last_step     TEXT DEFAULT '',
+    verify_status TEXT DEFAULT '',
+    verified_at   TEXT DEFAULT '',
     created_at    TEXT,
     updated_at    TEXT
 );
@@ -118,6 +120,19 @@ class AccountStore:
             self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.executescript(SCHEMA)
             self._conn.commit()
+        self._ensure_columns()
+
+    def _ensure_columns(self) -> None:
+        """老库平滑升级：CREATE TABLE IF NOT EXISTS 不会补列"""
+        with self._lock:
+            cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(accounts)")}
+            for col, ddl in (
+                ("verify_status", "TEXT DEFAULT ''"),
+                ("verified_at", "TEXT DEFAULT ''"),
+            ):
+                if col not in cols:
+                    self._conn.execute(f"ALTER TABLE accounts ADD COLUMN {col} {ddl}")
+            self._conn.commit()
 
     # ------------------------------------------------------------------
     # 写
@@ -149,6 +164,7 @@ class AccountStore:
         allowed = {
             "email", "password", "phone", "country", "locale", "status", "fail_reason",
             "attempts", "last_step", "proxy_ip", "proxy_session", "engine",
+            "verify_status", "verified_at",
         }
         sets, args = [], []
         for k, v in fields.items():
@@ -249,6 +265,39 @@ class AccountStore:
                 "SELECT status, COUNT(*) AS n FROM accounts GROUP BY status"
             ).fetchall()
         return {r["status"]: int(r["n"]) for r in rows}
+
+    # ------------------------------------------------------------------
+    # 存活校验
+    # ------------------------------------------------------------------
+    def set_verify(self, acc_id: int, status: str, detail: str = "") -> None:
+        self.update(acc_id, verify_status=status)
+        with self._lock:
+            self._conn.execute(
+                "UPDATE accounts SET verified_at=?, fail_reason=COALESCE(NULLIF(?,''), fail_reason) "
+                "WHERE id=?",
+                (time.strftime("%Y-%m-%d %H:%M:%S"), detail, acc_id),
+            )
+            self._conn.commit()
+
+    def need_verify(self, limit: int = 500, recheck: bool = False) -> list[AccountRecord]:
+        """待校验：created 且从未校验过（recheck=True 时连上次出错的也重查）"""
+        cond = "verify_status IS NULL OR verify_status=''" if not recheck \
+            else "(verify_status IS NULL OR verify_status='' OR verify_status='error')"
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM accounts WHERE status='created' AND ({cond}) "
+                "ORDER BY id ASC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [AccountRecord.from_row(dict(r)) for r in rows]
+
+    def verify_stats(self) -> dict[str, int]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT COALESCE(NULLIF(verify_status,''),'(unchecked)') AS v, COUNT(*) AS n "
+                "FROM accounts WHERE status='created' GROUP BY v"
+            ).fetchall()
+        return {r["v"]: int(r["n"]) for r in rows}
 
     # ------------------------------------------------------------------
     def export(self, out_dir: str, fmt: str = "csv", only_created: bool = True) -> str:

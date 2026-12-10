@@ -51,8 +51,10 @@ from core.fingerprint import FingerprintProfile
 from core.humanize import BehaviorConfig, Humanizer
 from core.proxy import ProxyPool, locale_for, pick_country
 from core.registrar import FailCode, Identity, Registrar, generate_identity
-from core.sms import make_provider
+from core.sms import NumberLedger, build_provider
 from core.store import AccountRecord, AccountStore
+from core.verify import STATUS_OK as VERIFY_OK
+from core.verify import AccountVerifier
 
 console = Console(force_terminal=True)
 
@@ -63,6 +65,7 @@ console = Console(force_terminal=True)
 RETRY_ACTION: dict[str, tuple[Optional[str], int]] = {
     FailCode.BLOCKED:        ("rotate", 30),
     FailCode.CAPTCHA:        ("rotate", 20),
+    FailCode.CROSSFLOW:      ("rotate", 25),
     FailCode.PHONE_REJECTED: ("keep", 8),
     FailCode.SMS_TIMEOUT:    ("keep", 8),
     FailCode.CODE_WRONG:     ("keep", 8),
@@ -180,7 +183,9 @@ class AccountWorker:
         self.engine = engine
         self.headless = headless
         self.factory = BrowserFactory(cfg, headless=headless)
-        self.sms = make_provider(cfg["sms"])
+        # build_provider 会把单平台也包进 router：号码段账本始终生效，
+        # 脏段在提交前就被拦下，而不是等 Google 拒一次才知道。
+        self.sms = build_provider(cfg["sms"], cfg["storage"]["db_path"])
         self.behavior = BehaviorConfig.from_cfg(cfg.get("behavior", {}))
         self.captcha_cfg = CaptchaConfig.from_cfg(cfg.get("captcha", {}))
         self.hist = cfg.get("history", {}) or {}
@@ -333,6 +338,7 @@ class AccountWorker:
                     sess.page, h, self.sms, self.captcha_cfg, country,
                     max_steps=int(self.cfg["runtime"].get("max_steps", 30)),
                     signup_url=self._signup_url(),
+                    crossflow_wait_s=int(self.cfg["runtime"].get("crossflow_wait_s", 0)),
                     log=self._log,
                 )
                 result = reg.run(ident, locale=locale)
@@ -540,8 +546,100 @@ def cmd_status(cfg: dict, args) -> None:
     console.print(f"[bold]limits:[/bold] {cfg.get('velocity')}")
 
 
+def cmd_verify(cfg: dict, args) -> None:
+    """
+    登录校验：注册成功 ≠ 账号活着。Google 对新号的处置是延迟的，
+    24–72 小时后才可能要求补手机号或被限制登录。批量跑完必须回验。
+    """
+    store = AccountStore(cfg["storage"]["db_path"])
+    proxies = ProxyPool(cfg.get("proxy", {}))
+    recs = store.need_verify(limit=args.limit, recheck=args.recheck)
+    if not recs:
+        console.print("[yellow]没有待校验账号（先 run，或用 --recheck 重查 error）[/yellow]")
+        return
+
+    engine = args.engine or cfg["runtime"].get("engine", "camoufox")
+    headless = args.headless if args.headless is not None else cfg["runtime"].get("headless", False)
+    factory = BrowserFactory(cfg, headless=headless)
+    behavior = BehaviorConfig.from_cfg(cfg.get("behavior", {}))
+
+    console.print(f"[bold]verify {len(recs)} 个账号  engine={engine}[/bold]")
+    counts: dict[str, int] = {}
+
+    for rec in recs:
+        if not rec.email:
+            store.set_verify(rec.id, "error", "no email")
+            counts["error"] = counts.get("error", 0) + 1
+            continue
+
+        # 复用注册时的 profile（同一个 seed = 同一份 cookie/指纹），
+        # 换新身份去登录反而更像盗号。
+        fp = FingerprintProfile.from_seed(
+            rec.profile_seed or f"acct-{rec.id}", "windows", "UTC", rec.locale or "en-US"
+        )
+        ep = proxies.build(fp.profile_id)
+        if cfg.get("proxy", {}).get("enabled") and ep.valid:
+            ep = proxies.resolve_geo(ep)
+
+        console.print(f"[cyan]#{rec.id}[/cyan] {rec.email}")
+        try:
+            with factory.launch(fp, ep, engine=engine) as sess:
+                h = Humanizer(sess.page, behavior)
+                res = AccountVerifier(
+                    sess.page, h, lambda m: console.print(f"  {m}")
+                ).run(rec.email, rec.password)
+
+            store.set_verify(rec.id, res.status, res.detail)
+            counts[res.status] = counts.get(res.status, 0) + 1
+            color = "green" if res.status == VERIFY_OK else "red"
+            console.print(f"  → [{color}]{res.status}[/{color}] {res.detail}")
+        except Exception as exc:
+            store.set_verify(rec.id, "error", f"{exc.__class__.__name__}: {str(exc)[:80]}")
+            counts["error"] = counts.get("error", 0) + 1
+            console.print(f"  → [red]error[/red] {exc}")
+
+    t = Table(title="verify 结果", show_header=True)
+    t.add_column("status")
+    t.add_column("count", justify="right")
+    for k, v in sorted(counts.items(), key=lambda kv: -kv[1]):
+        t.add_row(k, str(v))
+    console.print(t)
+
+
+def cmd_stats(cfg: dict, args) -> None:
+    store = AccountStore(cfg["storage"]["db_path"])
+
+    t1 = Table(title="注册状态", show_header=True)
+    t1.add_column("status")
+    t1.add_column("count", justify="right")
+    for k, v in sorted(store.stats().items(), key=lambda kv: -kv[1]):
+        t1.add_row(k, str(v))
+    console.print(t1)
+
+    t2 = Table(title="存活校验", show_header=True)
+    t2.add_column("verify_status")
+    t2.add_column("count", justify="right")
+    for k, v in sorted(store.verify_stats().items(), key=lambda kv: -kv[1]):
+        t2.add_row(k, str(v))
+    console.print(t2)
+
+    ledger = NumberLedger(cfg["storage"]["db_path"])
+    rows = ledger.top(10)
+    ledger.close()
+    if rows:
+        t3 = Table(title="号段账本 top10（成功率低的段会被拉黑）", show_header=True)
+        for c in ("prefix", "attempts", "ok", "rate", "streak_fail"):
+            t3.add_column(c, justify="right" if c != "prefix" else "left")
+        for r in rows:
+            color = "green" if r["rate"] >= 0.5 else "red"
+            t3.add_row(
+                r["prefix"], str(r["attempts"]), str(r["ok"]),
+                f"[{color}]{r['rate']:.0%}[/{color}]", str(r["streak_fail"]),
+            )
+        console.print(t3)
+
+
 def cmd_doctor(cfg: dict, args) -> None:
-    """环境自检：跑之前先确认依赖、内核、代理、接码 key 都是活的"""
     ok = True
     rows: list[tuple[str, str, str]] = []
 
@@ -633,6 +731,14 @@ def main() -> None:
     p_ls.add_argument("--status", default=None)
     p_ls.add_argument("--limit", type=int, default=30)
 
+    p_ver = sub.add_parser("verify", help="登录校验已注册账号的存活状态")
+    p_ver.add_argument("--limit", type=int, default=200)
+    p_ver.add_argument("--recheck", action="store_true", help="连上次 error 的也重查")
+    p_ver.add_argument("--engine", choices=["camoufox", "playwright"], default=None)
+    p_ver.add_argument("--headless", action="store_true", default=None)
+    p_ver.add_argument("--no-headless", dest="headless", action="store_false")
+
+    sub.add_parser("stats", help="注册 + 存活 + 号段统计")
     sub.add_parser("status")
     sub.add_parser("doctor")
 
@@ -642,6 +748,7 @@ def main() -> None:
     handlers: dict[str, Callable] = {
         "run": cmd_run, "resume": cmd_resume, "export": cmd_export,
         "list": cmd_list, "status": cmd_status, "doctor": cmd_doctor,
+        "verify": cmd_verify, "stats": cmd_stats,
     }
     handlers[args.cmd](cfg, args)
 

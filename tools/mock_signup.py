@@ -33,6 +33,10 @@ VALID_CODE = "123456"
 _SESSIONS: dict[str, dict] = {}
 _LOCK = threading.Lock()
 
+# 注册成功写进这里，/login 用它判断"账号是否存在 / 密码对不对"。
+# 进程内存储，重启即清空 —— 仿真服务本来就不该持久化任何东西。
+ACCOUNTS: dict[str, str] = {}
+
 MONTHS = ["January", "February", "March", "April", "May", "June", "July",
           "August", "September", "October", "November", "December"]
 
@@ -120,6 +124,27 @@ def _render_code(s: dict) -> bytes:
       </form>""")
 
 
+def _render_login_identifier(s: dict) -> bytes:
+    err = f"<div class='err'>{s['error']}</div>" if s.get("error") else ""
+    return _shell("Sign in", f"""
+      <h1>Sign in</h1>{err}
+      <form method="post" action="/login">
+        <input name="identifier" placeholder="Email or phone" autocomplete="off">
+        <button type="submit">Next</button>
+      </form>""")
+
+
+def _render_login_password(s: dict) -> bytes:
+    err = f"<div class='err'>{s['error']}</div>" if s.get("error") else ""
+    return _shell("Welcome", f"""
+      <h1>Welcome</h1>{err}
+      <p>{s.get('email', '')}</p>
+      <form method="post" action="/login">
+        <input type="password" name="Passwd" placeholder="Enter your password">
+        <button type="submit">Next</button>
+      </form>""")
+
+
 RENDERERS = {
     "name": _render_name, "birthday": _render_birthday, "username": _render_username,
     "password": _render_password, "phone": _render_phone, "code": _render_code,
@@ -158,7 +183,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(b'{"ok":true}', 200)
             return
 
-        if path == "/welcome":
+        if path in ("/welcome", "/myaccount"):
             sid = self._sid()
             s = _SESSIONS.get(sid, {})
             user = s.get("username", "user")
@@ -170,6 +195,26 @@ class Handler(BaseHTTPRequestHandler):
               <a href="https://myaccount.google.com">manage your Google Account</a>
             """)
             self._send(body)
+            return
+
+        if path == "/login":
+            sid = self._sid()
+            new = False
+            if not sid:
+                sid = uuid.uuid4().hex
+                with _LOCK:
+                    _SESSIONS[sid] = {"flow": "login", "stage": "identifier", "error": ""}
+                new = True
+            s = _SESSIONS[sid]
+            if s.get("stage") == "done":
+                self.send_response(303)
+                self.send_header("Location", "/welcome")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            body = (_render_login_identifier(s) if s.get("stage", "identifier") == "identifier"
+                    else _render_login_password(s))
+            self._send(body, 200, sid if new else "")
             return
 
         if path in ("/signup", "/", "/next"):
@@ -199,6 +244,7 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(length).decode("utf-8", "replace")
         form = {k: v[0] for k, v in parse_qs(raw).items()}
+        path = self.path.split("?")[0]
 
         sid = self._sid()
         if not sid:
@@ -207,65 +253,106 @@ class Handler(BaseHTTPRequestHandler):
 
         with _LOCK:
             s = _SESSIONS[sid]
-            step = STEPS[s["step"]] if s["step"] < len(STEPS) else "done"
-            s["error"] = ""
-            advance = True
-
-            if step == "name":
-                if not form.get("firstName") or not form.get("lastName"):
-                    s["error"], advance = "Enter a first and last name.", False
-                else:
-                    s["data"]["firstName"] = form["firstName"]
-                    s["data"]["lastName"] = form["lastName"]
-
-            elif step == "birthday":
-                if not all(form.get(k) for k in ("month", "day", "year", "gender")):
-                    s["error"], advance = "Enter a complete date of birth.", False
-                else:
-                    s["data"].update({k: form[k] for k in ("month", "day", "year", "gender")})
-
-            elif step == "username":
-                u = (form.get("username") or "").strip()
-                if not u:
-                    s["error"], advance = "Enter a username.", False
-                elif u.lower() == "taken":
-                    s["error"], advance = "That username is already taken. Try another.", False
-                else:
-                    s["username"] = u
-
-            elif step == "password":
-                if not form.get("Passwd") or form.get("Passwd") != form.get("ConfirmPasswd"):
-                    s["error"], advance = "Passwords do not match.", False
-                else:
-                    s["data"]["password"] = form["Passwd"]
-
-            elif step == "phone":
-                num = (form.get("phoneNumber") or "").replace(" ", "")
-                if not num.isdigit():
-                    s["error"], advance = "Enter a valid phone number.", False
-                elif num.endswith("9999"):
-                    # 脏号：MockSms 第一个号码就是 +15550009999。
-                    # 注意用后缀判定 —— 号码串以 1555 开头，startswith("999") 永远不命中。
-                    s["error"] = "This phone number has been used too many times."
-                    advance = False
-                else:
-                    s["phone"] = num
-
-            elif step == "code":
-                if form.get("code") != VALID_CODE:
-                    s["error"], advance = "That code didn't work. Try again.", False
-
-            if advance:
-                s["step"] += 1
-
-            # 用户名步骤读回值：注册器在提交前读 input_value，所以这里补一份
-            if "username" in form:
-                s.setdefault("username", form["username"])
+            location = self._handle_login(s, form) if path == "/login" \
+                else self._handle_signup(s, form)
 
         self.send_response(303)
-        self.send_header("Location", "/signup")
+        self.send_header("Location", location)
         self.send_header("Content-Length", "0")
         self.end_headers()
+
+    # ------------------------------------------------------------------
+    def _handle_signup(self, s: dict, form: dict) -> str:
+        step = STEPS[s["step"]] if s["step"] < len(STEPS) else "done"
+        s["error"] = ""
+        advance = True
+
+        if step == "name":
+            if not form.get("firstName") or not form.get("lastName"):
+                s["error"], advance = "Enter a first and last name.", False
+            else:
+                s["data"]["firstName"] = form["firstName"]
+                s["data"]["lastName"] = form["lastName"]
+
+        elif step == "birthday":
+            if not all(form.get(k) for k in ("month", "day", "year", "gender")):
+                s["error"], advance = "Enter a complete date of birth.", False
+            else:
+                s["data"].update({k: form[k] for k in ("month", "day", "year", "gender")})
+
+        elif step == "username":
+            u = (form.get("username") or "").strip()
+            if not u:
+                s["error"], advance = "Enter a username.", False
+            elif u.lower() == "taken":
+                s["error"], advance = "That username is already taken. Try another.", False
+            else:
+                s["username"] = u
+
+        elif step == "password":
+            if not form.get("Passwd") or form.get("Passwd") != form.get("ConfirmPasswd"):
+                s["error"], advance = "Passwords do not match.", False
+            else:
+                s["data"]["password"] = form["Passwd"]
+
+        elif step == "phone":
+            num = (form.get("phoneNumber") or "").replace(" ", "")
+            if not num.isdigit():
+                s["error"], advance = "Enter a valid phone number.", False
+            elif num.endswith("9999"):
+                # 脏号：MockSms 第一个号码就是 +15550009999。
+                # 注意用后缀判定 —— 号码串以 1555 开头，startswith("999") 永远不命中。
+                s["error"] = "This phone number has been used too many times."
+                advance = False
+            else:
+                s["phone"] = num
+
+        elif step == "code":
+            if form.get("code") != VALID_CODE:
+                s["error"], advance = "That code didn't work. Try again.", False
+
+        if advance:
+            s["step"] += 1
+
+        # 用户名步骤读回值：注册器在提交前读 input_value，所以这里补一份
+        if "username" in form:
+            s.setdefault("username", form["username"])
+
+        # 密码落库 = 这个账号已存在，/login 用它校验
+        if s.get("username") and s["data"].get("password"):
+            ACCOUNTS[f"{s['username']}@gmail.com"] = s["data"]["password"]
+
+        return "/signup"
+
+    def _handle_login(self, s: dict, form: dict) -> str:
+        s["error"] = ""
+        stage = s.get("stage", "identifier")
+
+        if stage == "identifier":
+            email = (form.get("identifier") or "").strip().lower()
+            if not email:
+                s["error"] = "Enter an email or phone number"
+                return "/login"
+            s["email"] = email
+            s["stage"] = "password"
+            return "/login"
+
+        email = s.get("email", "")
+        password = form.get("Passwd") or ""
+
+        if email not in ACCOUNTS:
+            s["error"] = "Couldn't find your Google Account"
+            s["stage"] = "identifier"
+            return "/login"
+
+        if ACCOUNTS[email] != password:
+            s["error"] = "Wrong password. Try again"
+            return "/login"
+
+        s["username"] = email.split("@")[0]
+        s["firstName"] = s.get("firstName") or "User"
+        s["stage"] = "done"
+        return "/myaccount"      # 真机登录成功落在 myaccount.google.com
 
 
 def serve(port: int = 8765) -> ThreadingHTTPServer:

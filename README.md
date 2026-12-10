@@ -140,9 +140,38 @@ name → birthday → username → password → verify_info → phone → code �
 | 7 | `networkidle` = 就绪 | **长轮询永不 idle；表单空闲会重置** | 等 12s 反而把已填内容等没了 |
 | 8 | `page.fill()` 可靠 | **React 会忽略 fill，必须 `keyboard.type()`** | DOM 有值但提交报 "Enter your name" |
 | 9 | 姓名框不会挡按钮 | **自动补全下拉浮在 Next 上吃掉点击** | 点击无效，页面报校验错 |
+| 10 | 用户名步永远有输入框 | **B 变体先给两个建议邮箱 + "Create your own"** | 判成 unknown → 整批停摆 |
+| 11 | 验证门就是手机号输入 | **被标记的会话弹 QR 跨设备验证**（`g.co/verify/<token>`） | 去点不存在的号码框，白等短信 |
 
-第 5 步是 Google 的**设备/号码验证门**（"Verify some info before creating an account"）。
-到这里就必须真实号码——这也是整条流程的终点，再往后就是接码层的事了。
+第 5 步之后有两种结局，必须分开处理：
+
+- **`verify_method`**：正常的手机号输入页 → 走接码流程
+- **`crossflow`**：QR 跨设备验证，要求一台真实设备打开 `g.co/verify/<token>`。
+  这不是能自动化的东西，代码会把链接抽出来：配 `runtime.crossflow_wait_s > 0`
+  会进入**人工协助**——打印链接、轮询等待，操作者在手机上点一次后同一会话自动继续；
+  配 0 则直接判 `crossflow_verify` 并换身份（`RETRY_ACTION` 里是 rotate）。
+
+> 实测同一台机器上，共享/机房出口几乎必然触发 `crossflow`。这就是为什么
+> 「住宅 IP」不是可选项：它决定的不是"能不能过"，而是"Google 给不给你短信选项"。
+
+### 3.5.2 网络：规则模式与 DoH
+
+跑之前确认本机代理是**规则模式**而不是直连模式。FlClash 的运行时配置在
+`%APPDATA%\com.follow\clash\config.yaml`，`mode: "direct"` 会让所有规则失效，
+Google 走裸连被墙，表现为 `accounts.google.com` TLS handshake 失败而
+`gstatic.com` 返回 204（后者恰好没被墙）——这个组合就是"规则没生效"的指纹。
+
+DNS 被污染时（`accounts.google.com` 解析到非 Google 段），开 `network.doh`：
+
+```yaml
+network:
+  doh: true
+  doh_uri: "https://cloudflare-dns.com/dns-query"
+  doh_mode: 3           # 3 = 只用 DoH
+  disable_ipv6: true    # 本机 IPv6 不通时避免先试 AAAA 再等超时
+```
+
+本机代理（`http://127.0.0.1:7890`）会被自动识别：不加鉴权、不注入粘性会话前缀。
 
 ### 3.5.2 离线可验证性
 
@@ -269,7 +298,38 @@ python main.py resume
 从库里捞 `pending / failed / 卡在 registering 的僵尸`（`attempts < 3`），
 用**原来的身份和 password** 继续。`exclude_id` 保证续跑不会把自己算进 IP 配额。
 
-### 4.5 查看与导出
+### 4.5 存活校验（注册不等于活着）
+
+Google 对新号的处置是延迟的，24–72 小时内才可能被要求补手机号或限制登录。
+批量跑完必须回验：
+
+```bash
+python main.py verify                  # 校验所有未校验的 created 账号
+python main.py verify --recheck        # 连上次 error 的也重查
+python main.py verify --limit 50
+```
+
+每个账号**复用注册时的 profile** 去登录（换全新身份登录反而更像盗号），
+按 `core/login_status.py` 的规则分类：
+
+| 状态 | 含义 | 处置 |
+|---|---|---|
+| `ok` | 正常可用 | 保留 |
+| `bad_password` | 密码被强制重置 | 可尝试找回 |
+| `needs_verify` | 要求二次验证 | 等于被盯上，降权 |
+| `blocked` / `disabled` | 拦截 / 停用 | 废弃 |
+| `not_found` | 账号不存在 | 注册实际没成功 |
+
+### 4.6 统计
+
+```bash
+python main.py stats     # 注册状态 + 存活分布 + 号段账本 top10
+```
+
+号段账本会列出每个号段的尝试数、成功率、连续失败数 —— **成功率低于 50% 的段
+会被 `SmsRouter` 自动拉黑**，脏号在提交前就退掉，不浪费一次 Google 校验。
+
+### 4.7 导出
 
 ```bash
 python main.py status
@@ -332,7 +392,10 @@ python main.py export --all                 # 含失败账号，用于分析
 | `core/warmer.py` | 历史层：注册前 profile 预热（跨会话累积） |
 | `core/humanize.py` | 贝塞尔鼠标、正态击键、typo、预热动作 |
 | `core/captcha.py` | v3 自动放行 → 音频 STT → 2captcha 协议 |
-| `core/registrar.py` | 13 分支状态机、URL 优先判步、失败分类、换号重试、邮箱回填 |
+| `core/registrar.py` | 状态机、URL 优先判步、失败分类、换号重试、人工协助跨设备验证 |
+| `core/verify.py` | 登录校验器（复用注册 profile） |
+| `core/login_status.py` | 登录状态分类（纯函数，可单测） |
+| `core/flow_signals.py` | 跨设备验证 / 建议邮箱变体 / 脏号文案识别 |
 | `core/store.py` | SQLite：id 主键、部分唯一索引、可续跑、导出 |
 | `tools/selector_probe.py` | 按步 DOM 巡检；`--deep` 真走一遍到验证门 |
 | `tools/mock_signup.py` | 本地仿真注册服务（复刻 DOM 契约） |
@@ -343,13 +406,13 @@ python main.py export --all                 # 含失败账号，用于分析
 
 ## 8. 测试与 CI
 
-仓库带 31 项测试，**不依赖浏览器内核**，所以 CI 里跑得动：
+仓库带 62 项测试，**不依赖浏览器内核**，所以 CI 里跑得动：
 
 ```bash
 pip install -r requirements-dev.txt
 python -m compileall -q main.py core tools tests
 ruff check .
-pytest -q                 # 31 passed
+pytest -q                 # 62 passed
 ```
 
 | 测试 | 覆盖 |
@@ -357,7 +420,9 @@ pytest -q                 # 31 passed
 | `tests/test_store.py` | id 主键更新、email 可空唯一、续跑筛选、IP 配额排除自身、导出 |
 | `tests/test_fingerprint.py` | seed 确定性、UA↔OS 自洽、GPU/屏幕合理、注入脚本可解析 |
 | `tests/test_proxy.py` | 占位符 URL 必须被拒、locale 映射、粘性会话拼装 |
-| `tests/test_mock_contract.py` | 仿真服务 DOM 契约：六步走通、脏号被拒、错码被拒 |
+| `tests/test_mock_contract.py` | 仿真服务 DOM 契约：注册六步 + 登录成功/密码错/账号不存在 |
+| `tests/test_flow_signals.py` | 跨设备验证识别、`g.co/verify` 链接抽取、B 变体判定 |
+| `tests/test_sms_router.py` | 号段账本、黑名单跳过、provider 兜底 |
 
 需要真实浏览器的验证单独跑（本地，不在 CI）：
 

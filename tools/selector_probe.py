@@ -57,6 +57,8 @@ STEP_SPEC: dict[str, list[list[str]]] = {
     "code": [['input[name="code"]', "#code", 'input[name="smsUserPin"]']],
     # 设备/号码验证门：没有输入框，到了这里就必须真实号码
     "verify_info": [],
+    # 跨设备验证（QR）：死路，必须换身份
+    "crossflow": [],
 }
 
 
@@ -77,6 +79,8 @@ STEP_INPUTS = {
     "phone": ['input[name="phoneNumber"]', "#phoneNumberId"],
     "code": ['input[name="code"]', "#code", 'input[name="smsUserPin"]'],
 }
+
+TERMINAL_STEPS = ("phone", "verify_info", "crossflow")
 
 
 def detect(page) -> str:
@@ -122,6 +126,11 @@ def detect(page) -> str:
         pass
     if "welcome" in body:
         return "done"
+    from core.flow_signals import is_crossflow, is_email_choice
+    if is_crossflow(url, body):
+        return "crossflow"
+    if is_email_choice(body):
+        return "username"      # B 变体：点了"创建自己的地址"才出输入框
     if "verify some info" in body:
         return "verify_info"
     return "unknown"
@@ -352,6 +361,18 @@ def fill_step(page, step: str) -> bool:
         elif step == "username":
             sel = ('input[name="Username"]' if page.query_selector('input[name="Username"]')
                    else 'input[name="username"]')
+            if not page.query_selector(sel):
+                # B 变体：先点"Create your own Gmail address"
+                for w in ("Create your own Gmail address", "创建您自己的 Gmail 地址"):
+                    loc = page.get_by_role("button", name=w, exact=False)
+                    if loc.count() == 0:
+                        loc = page.get_by_text(w, exact=False)
+                    if loc.count() > 0:
+                        loc.first.click()
+                        page.wait_for_timeout(1200)
+                        break
+                sel = ('input[name="Username"]' if page.query_selector('input[name="Username"]')
+                       else 'input[name="username"]')
             if not fill_verified(page, sel, f"probe{random.randint(10_000_000, 99_999_999)}"):
                 console.print("  [red]username 写入被清空[/red]")
                 return False
@@ -480,8 +501,15 @@ def main() -> int:
                 step = nxt
                 if step in STEP_SPEC:
                     record(step)
-            if step in ("phone", "verify_info"):
-                console.print("[green]已到达需要真实号码的验证门（到此为止）[/green]")
+            if step in TERMINAL_STEPS:
+                console.print("[green]已到达需要真实号码/真实设备的验证门（到此为止）[/green]")
+                if step == "crossflow":
+                    from core.flow_signals import extract_verify_link
+                    try:
+                        link = extract_verify_link(page.inner_text("body") or "")
+                    except Exception:
+                        link = ""
+                    console.print(f"  跨设备验证链接: [cyan]{link or '(未抽到)'}[/cyan]")
 
     t = Table(title="selector probe", show_header=True)
     t.add_column("step")

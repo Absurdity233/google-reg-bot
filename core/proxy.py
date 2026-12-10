@@ -49,6 +49,18 @@ def parse_proxy_url(url: str) -> Optional[dict]:
     }
 
 
+LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "0.0.0.0"}
+
+
+def is_local_proxy(url: str) -> bool:
+    """本机代理（Clash/V2Ray 之类）：没有鉴权，也不该注入粘性会话"""
+    info = parse_proxy_url(url)
+    if not info:
+        return False
+    host = urlparse(info["server"]).hostname or ""
+    return host in LOCAL_HOSTS
+
+
 @dataclass
 class ProxyEndpoint:
     url: str
@@ -119,6 +131,11 @@ class ProxyPool:
         session = self.session_template.format(profile_id=profile_id)
         base = self.gateway.rstrip("/")
 
+        # 本机代理（Clash 等）：不加鉴权、不加会话前缀。
+        # 它是个转发器，会话粘性由上游节点决定，塞用户名只会让它鉴权失败。
+        if is_local_proxy(base):
+            return ProxyEndpoint(url=base, session_id=profile_id)
+
         # 支持 http://user:pass@host:port 与 http://host:port 两种网关形态
         if "@" in base:
             scheme, rest = base.split("://", 1)
@@ -154,9 +171,7 @@ class ProxyPool:
             ip = r.json().get("ip") if "json" in r.headers.get("content-type", "") else r.text.strip()
             if ip:
                 ep.raw_ip = ip
-                geo = requests.get(
-                    self.geo_url.format(ip=ip), timeout=15
-                ).json()
+                geo = requests.get(self.geo_url.format(ip=ip), timeout=15).json()
                 ep.country = geo.get("countryCode", "")
                 ep.timezone = geo.get("timezone", "UTC") or "UTC"
                 ep.city = geo.get("city", "")

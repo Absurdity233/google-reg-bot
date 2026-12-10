@@ -33,6 +33,7 @@ from playwright.sync_api import Page
 from playwright.sync_api import TimeoutError as PWTimeout
 
 from .captcha import CaptchaConfig, CaptchaSolver
+from .flow_signals import extract_verify_link, is_crossflow, is_email_choice
 from .humanize import Humanizer
 from .sms import BaseSmsProvider, SmsError, country_id_for
 
@@ -102,6 +103,7 @@ EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+\-]{3,}@gmail\.com")
 class FailCode:
     BLOCKED = "blocked"              # 指纹/IP 被标记 → 换 seed + 换 IP
     CAPTCHA = "captcha_failed"       # 验证码解不掉 → 换 IP 重开
+    CROSSFLOW = "crossflow_verify"   # QR 跨设备验证死路 → 换 seed + 换 IP
     PHONE_REJECTED = "phone_rejected"  # 号码脏 → 只换号
     SMS_TIMEOUT = "sms_timeout"      # 收不到码 → 只换号
     USERNAME = "username_taken"      # 用户名冲突耗尽 → 换 seed
@@ -222,6 +224,7 @@ class Registrar:
         country_code: str,
         max_steps: int = 30,
         signup_url: str = "",
+        crossflow_wait_s: int = 0,
         log: Callable[[str], None] = print,
     ):
         self.page = page
@@ -230,6 +233,7 @@ class Registrar:
         self.country = country_code
         self.max_steps = max_steps
         self.signup_url = signup_url
+        self.crossflow_wait_s = crossflow_wait_s
         self.log = log
         self.captcha = CaptchaSolver(page, captcha_cfg, humanizer)
 
@@ -283,6 +287,31 @@ class Registrar:
 
                 if tag == "done":
                     return self._success()
+
+                if tag == "crossflow":
+                    # 跨设备验证（QR / g.co/verify）：Google 要求一台真实设备点一次。
+                    # 配了 crossflow_wait_s 就进入"人工协助"：打印链接、轮询等待，
+                    # 操作者在手机上点完，同一会话会自动继续走到手机号步骤。
+                    link = extract_verify_link(self._text())
+                    if not link:
+                        raise RegError(FailCode.CROSSFLOW, "qr gate without link")
+
+                    self.log(f"  [!] 跨设备验证: {link}")
+                    if self.crossflow_wait_s <= 0:
+                        raise RegError(FailCode.CROSSFLOW, link)
+
+                    self.log(f"  [!] 请在手机打开上面链接（最多等 {self.crossflow_wait_s}s）")
+                    deadline = time.time() + self.crossflow_wait_s
+                    passed = False
+                    while time.time() < deadline:
+                        time.sleep(3)
+                        if self._signature() != "crossflow":
+                            passed = True
+                            break
+                    if not passed:
+                        raise RegError(FailCode.CROSSFLOW, f"{link} timeout")
+                    self.log("  [OK] 设备验证已通过，继续")
+                    continue
 
                 if tag == "phone_rejected":
                     raise RegError(FailCode.PHONE_REJECTED, "detected on page")
@@ -504,6 +533,10 @@ class Registrar:
         body = self._text()
         if any(re.search(p, body) for p in PHONE_REUSE_PATTERNS):
             return "phone_rejected"
+        # 跨设备验证（QR / g.co/verify）：这是死路，不是手机号输入页。
+        # 必须在"要不要填手机号"之前判定，否则会去点一个不存在的号码框。
+        if is_crossflow(self.page.url, body):
+            return "crossflow"
         # Google 的设备/号码验证门：到这里就必须给真实号码了
         if "verify some info" in body or "verify it" in body and "phone" in body:
             return "verify_method"
@@ -515,6 +548,9 @@ class Registrar:
             return "agree"
         if "add recovery" in body or "recovery email" in body or "恢复选项" in body:
             return "skip"
+        # 用户名步骤的 B 变体（建议邮箱列表）：需要先点"创建自己的地址"
+        if is_email_choice(body):
+            return "username"
         return "unknown"
 
     def _check_block(self) -> None:
@@ -792,14 +828,28 @@ class Registrar:
         if self.username_attempts:
             hint = f"{hint}{random.randint(10, 9999)}"
 
-        # 真机是 name="Username"（大写 U），旧版/其他分支是小写，两个都试
+        # B 变体：先点"创建自己的 Gmail 地址"才能拿到输入框
         sel_used = None
-        for sel in ('input[name="Username"]', 'input[name="username"]'):
-            if self._fill([sel], hint):
-                sel_used = sel
+        for _attempt in range(3):
+            for sel in ('input[name="Username"]', 'input[name="username"]'):
+                if self.page.query_selector(sel):
+                    sel_used = sel
+                    break
+            if sel_used:
                 break
+            if not self._click_word([
+                "Create your own Gmail address", "创建您自己的 Gmail 地址",
+                "建立自己的 Gmail 地址", "Gmail アドレスを作成",
+                "Eigene Gmail-Adresse erstellen",
+            ]):
+                break
+            time.sleep(random.uniform(0.8, 1.5))
+
         if not sel_used:
             raise RegError(FailCode.SELECTOR, "username input not found")
+
+        if not self._fill([sel_used], hint):
+            raise RegError(FailCode.SELECTOR, "username input not fillable")
         time.sleep(random.uniform(1.0, 2.2))
 
         # 读回实际值 —— 注册成功后 Gmail 地址就是这个
