@@ -193,14 +193,65 @@ python tools/selector_probe.py -c config.mobile.yaml --engine playwright --deep
 一句话：`mobile` 把"必须第二台手机扫码"降级成"可能需要设备证明"，
 **出口 IP 才是决定给不给短信的那个变量**。
 
-### 3.5.3 按钮要点 aria-label，不是文本
+### 3.5.3 接码平台为什么在 2026 年失效（实测）
+
+把 QR 链接用浏览器打开，落点是：
+
+```
+https://accounts.google.com/devicephoneverification/consent
+"Your phone will open an SMS message with a code you need to send to verify
+ your phone. Your carrier may charge for SMS messages used for verification.
+ International SMS rates apply.   [Send SMS]"
+```
+
+这是 **outbound SMS**：Google 要你从手机**主动发**一条国际短信过去。
+
+| 类型 | 说明 | 接码平台 |
+|---|---|---|
+| inbound（旧） | Google 发码，你填进来 | 可用虚拟号 |
+| **outbound（现在）** | **你发码给 Google** | **不可用** |
+
+虚拟号服务提供的是"收码"，没有"代发国际短信"的能力；而且这条流程要的是
+真实运营商 SIM。所以 `sms.py` 里的接码层现在只对**旧版/其他站点**有意义，
+对当前 Google 注册是无效投入 —— 这不是配置问题，是流程变了。
+
+和 [`kingdudely/Roblox-Account-Generator`](https://github.com/kingdudely/Roblox-Account-Generator)
+的独立实测一致：「Inbound codes were cheap to source; an outbound SMS needs a real SIM.」
+
+**能替代的只有两条**：Android 账号管理器的 GMS 设备信任（需要真机/带 GMS 的模拟器），
+或者已有账号的会话。浏览器里没有第三条路。
+
+### 3.5.4 按钮要点 aria-label，不是文本
 
 Google 的"继续"实测是 `<a aria-label="Continue" jsname="hSRGPd">`，**innerText 为空**。
 所有按文字匹配的办法（`get_by_role`、JS 扫 innerText）都打不中。
 `registrar._click_aria()` 就是为此存在；同理"Create your own Gmail address"是嵌套 span，
 要用 Playwright 的 text 引擎取最小元素、再 `closest('a,button,[role=button]')` 上溯。
 
-### 3.6 网络：规则模式与 DoH
+### 3.6 住宅 IP：直连 TLS 代理 + 本地桥
+
+住宅代理常常只给 **HTTPS 入口**（TLS 到代理本身），而 Playwright 的
+`proxy.server` 只认 `http://` / `socks5://`。`tools/proxy_bridge.py`
+在本机开一个普通 HTTP CONNECT 代理转发到上游 TLS 代理：
+
+```bash
+python tools/proxy_bridge.py \
+  --upstream https://USER:PASS@HOST:5443 --port 8899
+```
+
+```yaml
+proxy:
+  gateway: "http://127.0.0.1:8899"
+```
+
+实测这条链路拿到的是真住宅：`170.100.130.22` → US/California/Sacramento,
+**Comcast Cable (AS33659)**, `hosting: false`。
+
+**但住宅 IP 不足以跳过验证门**：住宅 + Pixel 7 移动身份 + 有头，
+仍然停在 `crossflowverification/samedevice`。这说明 Google 除了 IP 和设备类别，
+还要自动化不可伪造的设备证明。
+
+### 3.7 网络：规则模式与 DoH
 
 跑之前确认本机代理是**规则模式**而不是直连模式。FlClash 的运行时配置在
 `%APPDATA%\com.follow\clash\config.yaml`，`mode: "direct"` 会让所有规则失效，
