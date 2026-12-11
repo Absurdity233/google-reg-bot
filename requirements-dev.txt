@@ -5,3 +5,6 @@ pyyaml>=6.0
 requests>=2.31
 rich>=13.0
 pytest>=8.0
+# Cloud Identity 的 JWT 用 RS256 签名；测试里会真生成密钥、真验签，
+# 所以 CI 也要装（~3 MB wheel，不是浏览器内核那种量级）。
+cryptography>=42.0
