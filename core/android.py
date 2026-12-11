@@ -658,3 +658,92 @@ AndroidRegistrar = GMSRegistrar
 
 def username_from(email: str) -> str:
     return email.split("@")[0] if email else ""
+
+
+# --------------------------------------------------------------------------
+# 批量：多设备并行
+# --------------------------------------------------------------------------
+@dataclass
+class BatchItem:
+    serial: str
+    index: int
+    result: Optional[AndroidResult] = None
+    error: str = ""
+
+
+def run_batch(
+    serials: list[str],
+    count: int,
+    adb_path: str = "adb",
+    log: Callable[[str], None] = print,
+    first: str = "",
+    last: str = "",
+    password: str = "",
+    year: str = "1995",
+    month: str = "May",
+    day: str = "12",
+    gender: str = "m",
+) -> list[BatchItem]:
+    """
+    在多个设备上并行建号，每个设备跑自己的账号队列。
+
+    每台设备独立身份（profile 目录、姓名、密码都不同），互不干扰；
+    单台设备失败不会带走整批 —— 失败的那条记录原因，设备接着跑下一个。
+
+    这是"有吞吐量的批量"的正确形态：机器把每台设备推到验证门，
+    操作者只需要按顺序在设备上扫脸（或补短信），其余全自动。
+    """
+    import queue
+    import random
+    import threading
+
+    from .registrar import NAME_BANKS
+
+    work: queue.Queue[int] = queue.Queue()
+    for i in range(count):
+        work.put(i)
+
+    out: list[BatchItem] = []
+    lock = threading.Lock()
+    # NAME_BANKS["en"] 是 (firsts, lasts) 二元组，不是字典
+    firsts, lasts = NAME_BANKS.get("en", (["Alex", "Jordan"], ["Bennett", "Foster"]))
+
+    def worker(serial: str) -> None:
+        adb = ADB(serial=serial, adb_path=adb_path)
+        while True:
+            try:
+                idx = work.get_nowait()
+            except queue.Empty:
+                return
+
+            fn = first or random.choice(firsts)
+            ln = last or random.choice(lasts)
+            pw = password or (
+                f"{random.choice(['Cobalt', 'Amber', 'Slate', 'Ivory', 'Onyx'])}"
+                f"{random.choice(['River', 'Falcon', 'Harbor', 'Summit'])}"
+                f"{random.randint(1000, 9999)}!"
+            )
+            reg = GMSRegistrar(adb, log=lambda m, s=serial, i=idx: log(f"[{s}#{i}] {m}"))
+            item = BatchItem(serial=serial, index=idx)
+            try:
+                # 每台设备上的每个账号都从干净状态开始
+                adb.shell("am force-stop com.google.android.gms")
+                adb.shell("am force-stop com.android.settings")
+                adb.shell("input keyevent 3")
+                time.sleep(1.5)
+                item.result = reg.run(fn, ln, pw, year=year, month=month,
+                                      day=day, gender=gender)
+            except Exception as exc:  # noqa: BLE001
+                item.error = str(exc)[:160]
+            with lock:
+                out.append(item)
+            work.task_done()
+
+    threads = [threading.Thread(target=worker, args=(s,), daemon=True) for s in serials]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    out.sort(key=lambda x: x.index)
+    return out

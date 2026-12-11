@@ -647,56 +647,83 @@ def cmd_android(cfg: dict, args) -> None:
     机器把姓名/生日/用户名/密码全填完，到验证门停下，把邮箱+密码交给你，
     你在可信真机上补完最后一步即可。
     """
-    from core.android import ADB, STEP_PHONE_REQUIRED, GMSRegistrar
+    from core.android import ADB, STEP_PHONE_REQUIRED, GMSRegistrar, run_batch
 
     store = AccountStore(cfg["storage"]["db_path"])
-    adb = ADB(serial=args.serial, adb_path=args.adb or "adb")
-    reg = GMSRegistrar(adb, console.print, dump_on_fail=args.screenshot)
-
-    seed = f"android-{int(time.time())}"
-    ident = generate_identity("en-US", seed)
-    first = args.first or ident.first_name
-    last = args.last or ident.last_name
-    password = args.password or ident.password
-
-    console.print(f"[bold]android 建号[/bold] device={args.serial or '(default)'} "
-                  f"name={first} {last}")
-
-    ok, detail = reg.preflight()
-    console.print(f"preflight: {'PASS' if ok else 'FAIL'} — {detail}")
-    if not ok:
+    serials = [s.strip() for s in (args.serials or args.serial or "").split(",") if s.strip()]
+    if not serials:
+        try:
+            serials = ADB(adb_path=args.adb or "adb").devices()
+        except Exception as exc:  # noqa: BLE001
+            console.print(f"[red]adb 不可用: {exc}[/red]")
+            sys.exit(2)
+    if not serials:
+        console.print("[red]没有在线设备[/red]（adb devices 为空）")
         sys.exit(2)
 
-    result = reg.run(
-        first, last, password,
-        year=args.year, month=args.month, day=args.day, gender=args.gender,
-        username_hint=args.username or "",
-    )
+    console.print(f"[bold]android 建号[/bold] devices={serials} count={args.count}")
 
-    if result.ok:
-        console.print(f"[green]✔ 账号已创建[/green] {result.email}")
-    elif result.code == STEP_PHONE_REQUIRED:
-        console.print("[yellow]停在手机验证门（模拟器无 Skip）[/yellow]")
-        console.print(f"  邮箱: {result.email}")
-        console.print(f"  密码: {result.password}")
-        console.print("  → 在一台可信真机上用同一账号收尾即可；或用 --serial 指向真机重跑")
+    if args.count <= 1:
+        adb = ADB(serial=serials[0], adb_path=args.adb or "adb")
+        reg = GMSRegistrar(adb, console.print, dump_on_fail=args.screenshot)
+        seed = f"android-{int(time.time())}"
+        ident = generate_identity("en-US", seed)
+        ok, detail = reg.preflight()
+        console.print(f"preflight: {'PASS' if ok else 'FAIL'} — {detail}")
+        if not ok:
+            sys.exit(2)
+        result = reg.run(
+            args.first or ident.first_name, args.last or ident.last_name,
+            args.password or ident.password, year=args.year, month=args.month,
+            day=args.day, gender=args.gender, username_hint=args.username or "",
+        )
+        _record_android(store, result, args, seed)
     else:
-        console.print(f"[red]✘ {result.code}[/red] {result.detail}")
-
-    # 落库：phone_required 的账号是"半成品"，留着让人工补最后一步
-    rec = AccountRecord(
-        first_name=first, last_name=last, birthday=f"{args.year}-05-12",
-        gender=args.gender, password=password, country="ANDROID", locale="en-US",
-        profile_seed=seed, profile_id=seed, email=result.email or "",
-        status="created" if result.ok else ("phone_required" if result.code == STEP_PHONE_REQUIRED else "failed"),
-        fail_reason=result.reason if not result.ok else "",
-        engine="android",
-    )
-    acc_id = store.insert(rec)
-    console.print(f"  已记录 id={acc_id} status={rec.status}")
+        items = run_batch(serials, args.count, adb_path=args.adb or "adb",
+                          log=console.print, first=args.first, last=args.last,
+                          password=args.password, year=args.year, month=args.month,
+                          day=args.day, gender=args.gender)
+        pending = []
+        for it in items:
+            if it.result is None:
+                console.print(f"  [#{it.index}] [red]异常[/red] {it.error}")
+                continue
+            _record_android(store, it.result, args, f"android-{it.index}")
+            if it.result.code == STEP_PHONE_REQUIRED:
+                pending.append(it.result)
+        console.print(f"\n[bold]批量完成[/bold] {len(items)} 个，待扫脸 {len(pending)} 个")
+        for r in pending:
+            console.print(f"  {r.email:38s} {r.password}")
 
     if args.screenshot:
         console.print(f"  截图: {args.screenshot}")
+
+
+def _record_android(store, result, args, seed: str) -> None:
+    from core.android import STEP_PHONE_REQUIRED
+
+    if result.ok:
+        status = "created"
+    elif result.code == STEP_PHONE_REQUIRED:
+        status = "phone_required"
+    else:
+        status = "failed"
+    rec = AccountRecord(
+        first_name=args.first or "Android", last_name=args.last or "User",
+        birthday=f"{args.year}-05-12", gender=args.gender,
+        password=result.password, country="ANDROID", locale="en-US",
+        profile_seed=seed, profile_id=seed, email=result.email or "",
+        status=status, fail_reason=result.reason if not result.ok else "",
+        engine="android",
+    )
+    acc_id = store.insert(rec)
+    if result.ok:
+        mark = "[green]OK[/green]"
+    elif result.code == STEP_PHONE_REQUIRED:
+        mark = "[yellow]待扫脸[/yellow]"
+    else:
+        mark = f"[red]{result.code}[/red]"
+    console.print(f"  #{acc_id} {mark} {result.email or '(无邮箱)'} {result.detail}")
 
 
 def cmd_doctor(cfg: dict, args) -> None:
@@ -800,6 +827,8 @@ def main() -> None:
 
     p_and = sub.add_parser("android", help="Android/GMS 通道建号（设备信任路径）")
     p_and.add_argument("--serial", default="", help="如 emulator-5556")
+    p_and.add_argument("--serials", default="", help="多设备并行，逗号分隔；省略则自动发现在线设备")
+    p_and.add_argument("--count", type=int, default=1, help="批量个数（>1 时多设备并行跑队列）")
     p_and.add_argument("--adb", default="", help="adb 可执行文件路径")
     p_and.add_argument("--first", default="")
     p_and.add_argument("--last", default="")
