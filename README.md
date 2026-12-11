@@ -495,6 +495,48 @@ GMS 的界面是 **WebView**（devtools 端口没开、CDP 进不去），但 ui
 无障碍树**能读到它渲染出来的文字和按钮**，所以按文本驱动可行——这也是
 `tools/avd_walk.py` 存在的原因。
 
+## 4.9 Cloud Identity 批量建号（唯一无人值守的批量路线）
+
+浏览器和 GMS 两条路都被"设备验证"卡住（见 3.5 与 4.8），因为免费个人账号
+**每个都要一次人类或真实 SIM 的动作**。Cloud Identity 绕开了这个前提：
+信任由**域名**承担，管理员验证一次，之后用户全部由 Admin SDK 创建，零逐号验证。
+
+```bash
+# 0) 先证明签名链路可用（不联网）
+python tools/cloud_identity_bulk.py --selftest
+
+# 1) 只打印将要发出的请求
+python tools/cloud_identity_bulk.py --sa key.json --admin boss@example.com \
+    --domain example.com --count 5 --dry-run
+
+# 2) 真跑（Cloud Identity Free 约 50/域名）
+python tools/cloud_identity_bulk.py --sa key.json --admin boss@example.com \
+    --domain example.com --count 50 --prefix batch01 --out data/ci_users.csv
+```
+
+前置（缺一不可）：
+
+1. 一个**已验证域名**（Workspace 或 Cloud Identity Free 里做完所有权验证）
+2. 一个**超管账号**（域级委派要冒充它）
+3. 一个 GCP 项目 + 服务账号，启用 **Admin SDK API**，并在 Admin 控制台
+   `安全 → API 控制 → 域级委派` 填 client_id 与 scope
+   `https://www.googleapis.com/auth/admin.directory.user`
+4. 配额：Cloud Identity Free 每域约 50 用户（`--count` 超过会被拦下，
+   跨域续跑用 `--start`）
+
+失败语义（都按批处理语义设计，不是抛异常了事）：
+
+| HTTP | 含义 | 处置 |
+|---|---|---|
+| 200 | 建成 | 计入成功，写 CSV |
+| 409 | 地址已存在 | 跳过继续（可重跑，幂等） |
+| 403 | 委派/许可/权限 | **中止整批**（继续只会把 50 个都试一遍） |
+| 429/5xx | 限流/后端 | 指数退避重试 3 次 |
+| 400 | 字段/口令不合规 | 打印 Google 原始 message |
+
+不依赖 `google-auth`：只用 `cryptography` 签 RS256 + 标准库发请求。
+`--selftest` 会在本地生成临时 RSA 密钥、签名并**真验签**，证明 crypto 链路可用。
+
 ## 5. 通过率调参表
 
 按影响从大到小：
