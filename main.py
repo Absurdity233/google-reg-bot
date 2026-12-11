@@ -665,7 +665,8 @@ def cmd_android(cfg: dict, args) -> None:
 
     if args.count <= 1:
         adb = ADB(serial=serials[0], adb_path=args.adb or "adb")
-        reg = GMSRegistrar(adb, console.print, dump_on_fail=args.screenshot)
+        reg = GMSRegistrar(adb, console.print, dump_on_fail=args.screenshot,
+                           fast=args.fast, pace=args.pace)
         seed = f"android-{int(time.time())}"
         ident = generate_identity("en-US", seed)
         ok, detail = reg.preflight()
@@ -682,7 +683,7 @@ def cmd_android(cfg: dict, args) -> None:
         items = run_batch(serials, args.count, adb_path=args.adb or "adb",
                           log=console.print, first=args.first, last=args.last,
                           password=args.password, year=args.year, month=args.month,
-                          day=args.day, gender=args.gender)
+                          day=args.day, gender=args.gender, fast=args.fast, pace=args.pace)
         pending = []
         for it in items:
             if it.result is None:
@@ -829,6 +830,10 @@ def main() -> None:
     p_and.add_argument("--serial", default="", help="如 emulator-5556")
     p_and.add_argument("--serials", default="", help="多设备并行，逗号分隔；省略则自动发现在线设备")
     p_and.add_argument("--count", type=int, default=1, help="批量个数（>1 时多设备并行跑队列）")
+    p_and.add_argument("--fast", action="store_true",
+                       help="快模式：等待压到 0.6 倍（实测最快且仍稳）")
+    p_and.add_argument("--pace", type=float, default=0.0,
+                       help="等待倍率，0 表示按 --fast 走：1.0 稳 / 0.6 快")
     p_and.add_argument("--adb", default="", help="adb 可执行文件路径")
     p_and.add_argument("--first", default="")
     p_and.add_argument("--last", default="")

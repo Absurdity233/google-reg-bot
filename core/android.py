@@ -236,7 +236,7 @@ class ADB:
     # ------------------------------------------------------------------
     def ui(self, retries: int = 2) -> list[Node]:
         for _ in range(retries):
-            self.shell("uiautomator dump /sdcard/ui.xml >/dev/null 2>&1")
+            self.shell("uiautomator dump --compressed /sdcard/ui.xml >/dev/null 2>&1")
             nodes = parse_nodes(self.shell("cat /sdcard/ui.xml"))
             if nodes:
                 return nodes
@@ -265,7 +265,7 @@ class ADB:
         实测：BACK 之后 Month/Day/Year 全变回 placeholder；ESC 之后原样保留。
         """
         self.key(111)
-        time.sleep(1.0)
+        time.sleep(0.35)
 
     def clear_field(self) -> None:
         self.shell("input keyevent " + " ".join(["67"] * 40))
@@ -325,11 +325,45 @@ class GMSRegistrar:
     """驱动 GMS 账号管理器建号。到手机验证门停下，把邮箱/密码交回调用方。"""
 
     def __init__(self, adb: ADB, log: Callable[[str], None] = print,
-                 dump_on_fail: str = ""):
+                 dump_on_fail: str = "", fast: bool = False, pace: float = 0.0):
         self.adb = adb
         self.log = log
         self.dump_on_fail = dump_on_fail
         self.steps: list[str] = []
+        # 等待倍率。实测（同一台 AVD，同一账号规模）：
+        #   1.00 → 约 116 s/账号，稳定
+        #   0.80 → 约  95 s/账号，仍稳定
+        #   0.60 → 约  67 s，但生日页会等不到（WebView 提交输入要 ~1 s）
+        # 结论：0.8 是安全上限；再快就是拿成功率换速度，不值。
+        if pace > 0:
+            self.pace = pace
+        elif fast:
+            self.pace = 0.8
+        else:
+            self.pace = 1.0
+        self._cache: Optional[list[Node]] = None
+
+    def _sleep(self, seconds: float) -> None:
+        time.sleep(seconds * self.pace)
+
+    # -- dump 缓存 ------------------------------------------------------
+    # 每次 uiautomator dump 约 2 s，是唯一的成本大头。同一屏的多次查询
+    # 共用一份；只有点击/输入之后才失效。
+    def _ui(self, refresh: bool = False) -> list[Node]:
+        if refresh or self._cache is None:
+            self._cache = self.adb.ui()
+        return self._cache
+
+    def _invalidate(self) -> None:
+        self._cache = None
+
+    def _tap(self, node: Node, roots: Optional[list[Node]] = None) -> None:
+        self.adb.tap_node(node, roots if roots is not None else self._ui())
+        self._invalidate()
+
+    def _tap_xy(self, x: int, y: int) -> None:
+        self.adb.tap(x, y)
+        self._invalidate()
 
     # ------------------------------------------------------------------
     # 基础动作
@@ -351,24 +385,24 @@ class GMSRegistrar:
     def _tap_words(self, words: Iterable[str], what: str, timeout: float = 20.0) -> bool:
         end = time.time() + timeout
         while time.time() < end:
-            nodes = self.adb.ui()
+            nodes = self._ui()
             n = self._find(nodes, words)
             if n is not None:
-                self.adb.tap_node(n, nodes)
+                self._tap(n, nodes)
                 self.log(f"  tap {what}: {n.label[:36]!r}")
-                time.sleep(1.2)
+                self._sleep(1.2)
                 return True
-            time.sleep(1.2)
+            self._sleep(1.2)
         self.log(f"  [X] 找不到 {what} {list(words)[:2]}")
         return False
 
     def _wait_words(self, words: Iterable[str], what: str, timeout: float = 30.0) -> Optional[list[Node]]:
         end = time.time() + timeout
         while time.time() < end:
-            nodes = self.adb.ui()
+            nodes = self._ui(refresh=True)
             if self._find(nodes, words) is not None:
                 return nodes
-            time.sleep(1.5)
+            self._sleep(1.5)
         self.log(f"  [X] 等不到 {what}")
         return None
 
@@ -378,47 +412,49 @@ class GMSRegistrar:
         return self._tap_words(TXT_NEXT, "NEXT")
 
     def _fill_edit(self, index: int, value: str) -> bool:
-        nodes = self.adb.ui()
+        nodes = self._ui()
         eds = edits_in_order(nodes)
         if index >= len(eds):
             self.log(f"  [X] 第 {index} 个输入框不存在（共 {len(eds)}）")
             return False
         adb = self.adb
         adb.tap(*eds[index].center)
-        time.sleep(0.7)
+        self._sleep(0.7)
         # 只有已有内容才清空：对空框狂发 DEL 在 WebView 里会向上冒泡
         if (eds[index].text or "").strip():
             adb.clear_field()
-            time.sleep(0.3)
+            self._sleep(0.3)
         adb.text(value)
-        time.sleep(0.9)
+        self._invalidate()
+        self._sleep(0.9)
         # 回读：值没进去就再输一次（WebView 偶发吞键）
-        nodes = self.adb.ui()
+        nodes = self._ui()
         eds2 = edits_in_order(nodes)
         if index < len(eds2) and eds2[index].text.strip() != value.strip():
-            adb.tap(*eds2[index].center)
-            time.sleep(0.5)
+            self._tap_xy(*eds2[index].center)
+            self._sleep(0.5)
             adb.text(value)
-            time.sleep(0.8)
+            self._invalidate()
+            self._sleep(0.8)
         self.log(f"  fill[{index}] = {value[:14]}")
         return True
 
     def _pick_spinner(self, index: int, option_words: Iterable[str], what: str) -> bool:
-        nodes = self.adb.ui()
+        nodes = self._ui()
         sp = spinners(nodes)
         if index >= len(sp):
             self.log(f"  [X] 第 {index} 个 Spinner 不存在")
             return False
-        self.adb.tap(*sp[index].center)
-        time.sleep(1.8)
-        nodes = self.adb.ui()
+        self._tap_xy(*sp[index].center)
+        self._sleep(1.8)
+        nodes = self._ui()
         n = self._find(nodes, option_words)
         if n is None:
             self.log(f"  [X] Spinner 里找不到 {what}")
             return False
-        self.adb.tap_node(n, nodes)
+        self._tap(n, nodes)
         self.log(f"  pick {what}: {n.label[:20]!r}")
-        time.sleep(1.5)
+        self._sleep(1.5)
         return True
 
     # ------------------------------------------------------------------
@@ -466,7 +502,7 @@ class GMSRegistrar:
 
         self.log("  → 打开账号设置")
         self.adb.start("android.settings.SYNC_SETTINGS")
-        time.sleep(2.5)
+        self._sleep(2.5)
 
         if not self._tap_words(TXT_ADD_ACCOUNT, "Add account"):
             return self._fail(STEP_SELECTOR, "没有 Add account")
@@ -505,11 +541,11 @@ class GMSRegistrar:
 
         # 邮箱选择页（A/B 分支，出现就选第一个建议）
         if self._wait_words(("Create an email address",), "邮箱选择页", timeout=12):
-            nodes = self.adb.ui()
+            nodes = self._ui()
             rbs = radios(nodes)
             if rbs:
-                self.adb.tap(*rbs[0].center)
-                time.sleep(1.2)
+                self._tap_xy(*rbs[0].center)
+                self._sleep(1.2)
                 labels = [n.label for n in walk(nodes) if n.label and "@gmail.com" in n.label]
                 if labels:
                     email = labels[0]
@@ -544,9 +580,9 @@ class GMSRegistrar:
             if attempt == 0:
                 self._fill_edit(0, name)
             self._tap_next()
-            time.sleep(2.6)
+            self._sleep(2.6)
 
-            nodes = self.adb.ui()
+            nodes = self._ui()
             taken = self._find(nodes, TXT_TAKEN) is not None
             still_here = self._find(nodes, ("How you’ll sign in", "How you'll sign in")) is not None
 
@@ -559,8 +595,8 @@ class GMSRegistrar:
             cand = self._wait_suggestion(2.5)
             if cand is not None:
                 self.log(f"  [i] 被占用 → 点建议 {cand.label}")
-                self.adb.tap_node(cand, nodes)
-                time.sleep(1.5)
+                self._tap(cand, nodes)
+                self._sleep(1.5)
                 name = cand.label
             else:
                 name = f"{hint}{int(time.time()) % 10000}"
@@ -578,11 +614,11 @@ class GMSRegistrar:
         """
         end = time.time() + timeout
         while time.time() < end:
-            nodes = self.adb.ui()
+            nodes = self._ui(refresh=True)
             cand = self._available_username(nodes)
             if cand is not None:
                 return cand
-            time.sleep(0.8)
+            self._sleep(0.8)
         return None
 
     def _available_username(self, nodes: list[Node]) -> Optional[Node]:
@@ -629,8 +665,8 @@ class GMSRegistrar:
 
         # 没有 Skip：点 Use another device 看是否给我们别的路
         if self._tap_words(TXT_ANOTHER_DEVICE, "Use another device", timeout=5):
-            time.sleep(3)
-            nodes = self.adb.ui()
+            self._sleep(3)
+            nodes = self._ui()
             if self._find(nodes, TXT_QR) is not None:
                 return AndroidResult(False, STEP_QR, email=email, password=password,
                                      detail="another-device → QR", steps=self.steps)
@@ -683,6 +719,8 @@ def run_batch(
     month: str = "May",
     day: str = "12",
     gender: str = "m",
+    fast: bool = False,
+    pace: float = 0.0,
 ) -> list[BatchItem]:
     """
     在多个设备上并行建号，每个设备跑自己的账号队列。
@@ -723,7 +761,8 @@ def run_batch(
                 f"{random.choice(['River', 'Falcon', 'Harbor', 'Summit'])}"
                 f"{random.randint(1000, 9999)}!"
             )
-            reg = GMSRegistrar(adb, log=lambda m, s=serial, i=idx: log(f"[{s}#{i}] {m}"))
+            reg = GMSRegistrar(adb, log=lambda m, s=serial, i=idx: log(f"[{s}#{i}] {m}"),
+                               fast=fast, pace=pace)
             item = BatchItem(serial=serial, index=idx)
             try:
                 # 每台设备上的每个账号都从干净状态开始
