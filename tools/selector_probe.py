@@ -364,6 +364,27 @@ def fill_step(page, step: str) -> bool:
                 return False
             page.keyboard.press("Tab")
         elif step == "username":
+            # B 变体：Google 给出建议地址时，**一打字就会切成"选地址"列表并把输入框清空**，
+            # 所以必须先点建议（或点"创建自己的地址"），不能直接往里写。
+            picked = page.evaluate(
+                """() => {
+                    const rx = /^[A-Za-z0-9.]{4,}@gmail\\.com$/;
+                    const cand = [...document.querySelectorAll('a,span,div,button,li')]
+                        .filter(e => e.children.length <= 2 && rx.test((e.innerText || '').trim()));
+                    if (cand.length) {
+                        const t = cand[0].closest('a,button,[role=button],[role=radio],[jsname]') || cand[0];
+                        t.click();
+                        return (cand[0].innerText || '').trim();
+                    }
+                    return '';
+                }"""
+            )
+            if picked:
+                # 点了建议就等于选好了地址，不要再往输入框打字（会把它清空）
+                console.print(f"  点了建议地址: {picked}")
+                page.wait_for_timeout(1800)
+                return True
+
             sel = ('input[name="Username"]' if page.query_selector('input[name="Username"]')
                    else 'input[name="username"]')
             if not page.query_selector(sel):
