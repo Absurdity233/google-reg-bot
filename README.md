@@ -580,6 +580,28 @@ G-123456<Ctrl-Z>
 3. **算单位成本**：一个号能出几个账号（多数是 1 个）。用 `main.py stats`
    的号段账本记成功率，低于 50% 的段直接弃用。
 
+### 模拟器能组短信，但发不出去（实测）
+
+AVD 的 Play 镜像里**有短信应用**（`com.google.android.apps.messaging`），
+所以 `sms:` 意图可以被派发、可以被 `SENDTO` 唤起到"已填好号码和正文"的编辑框：
+
+```bash
+adb shell am start -a android.intent.action.SENDTO -d "sms:+15551234567" --es sms_body "G-123456"
+```
+
+但**模拟器的射频是假的**：消息进不了运营商网络，Google 永远收不到。
+
+所以结论是物理层的，不是代码层的：
+
+| 需要的能力 | 模拟器 | 真机 |
+|---|---|---|
+| 跑验证页、点 Send SMS | ✅ | ✅ |
+| 组出 `sms:<号码>?body=<code>` | ✅ | ✅ |
+| **真的把短信发到 Google** | ❌ 无射频 | ✅ 有 SIM |
+| 通过 Play Integrity 拿 Skip | ❌ 通用型号 | ✅ |
+
+这也是为什么"不用真机"和"要 @gmail.com 批量"这两件事无法同时成立。
+
 ## 5. 通过率调参表
 
 按影响从大到小：
