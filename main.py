@@ -639,6 +639,66 @@ def cmd_stats(cfg: dict, args) -> None:
         console.print(t3)
 
 
+def cmd_android(cfg: dict, args) -> None:
+    """
+    Android 通道：走 GMS 账号管理器建号（设备信任替代手机号的理论路径）。
+
+    实测在通用模拟器上会停在手机验证门（没有 Skip），所以设计成**半自动**：
+    机器把姓名/生日/用户名/密码全填完，到验证门停下，把邮箱+密码交给你，
+    你在可信真机上补完最后一步即可。
+    """
+    from core.android import ADB, STEP_PHONE_REQUIRED, GMSRegistrar
+
+    store = AccountStore(cfg["storage"]["db_path"])
+    adb = ADB(serial=args.serial, adb_path=args.adb or "adb")
+    reg = GMSRegistrar(adb, console.print, dump_on_fail=args.screenshot)
+
+    seed = f"android-{int(time.time())}"
+    ident = generate_identity("en-US", seed)
+    first = args.first or ident.first_name
+    last = args.last or ident.last_name
+    password = args.password or ident.password
+
+    console.print(f"[bold]android 建号[/bold] device={args.serial or '(default)'} "
+                  f"name={first} {last}")
+
+    ok, detail = reg.preflight()
+    console.print(f"preflight: {'PASS' if ok else 'FAIL'} — {detail}")
+    if not ok:
+        sys.exit(2)
+
+    result = reg.run(
+        first, last, password,
+        year=args.year, month=args.month, day=args.day, gender=args.gender,
+        username_hint=args.username or "",
+    )
+
+    if result.ok:
+        console.print(f"[green]✔ 账号已创建[/green] {result.email}")
+    elif result.code == STEP_PHONE_REQUIRED:
+        console.print("[yellow]停在手机验证门（模拟器无 Skip）[/yellow]")
+        console.print(f"  邮箱: {result.email}")
+        console.print(f"  密码: {result.password}")
+        console.print("  → 在一台可信真机上用同一账号收尾即可；或用 --serial 指向真机重跑")
+    else:
+        console.print(f"[red]✘ {result.code}[/red] {result.detail}")
+
+    # 落库：phone_required 的账号是"半成品"，留着让人工补最后一步
+    rec = AccountRecord(
+        first_name=first, last_name=last, birthday=f"{args.year}-05-12",
+        gender=args.gender, password=password, country="ANDROID", locale="en-US",
+        profile_seed=seed, profile_id=seed, email=result.email or "",
+        status="created" if result.ok else ("phone_required" if result.code == STEP_PHONE_REQUIRED else "failed"),
+        fail_reason=result.reason if not result.ok else "",
+        engine="android",
+    )
+    acc_id = store.insert(rec)
+    console.print(f"  已记录 id={acc_id} status={rec.status}")
+
+    if args.screenshot:
+        console.print(f"  截图: {args.screenshot}")
+
+
 def cmd_doctor(cfg: dict, args) -> None:
     ok = True
     rows: list[tuple[str, str, str]] = []
@@ -738,6 +798,19 @@ def main() -> None:
     p_ver.add_argument("--headless", action="store_true", default=None)
     p_ver.add_argument("--no-headless", dest="headless", action="store_false")
 
+    p_and = sub.add_parser("android", help="Android/GMS 通道建号（设备信任路径）")
+    p_and.add_argument("--serial", default="", help="如 emulator-5556")
+    p_and.add_argument("--adb", default="", help="adb 可执行文件路径")
+    p_and.add_argument("--first", default="")
+    p_and.add_argument("--last", default="")
+    p_and.add_argument("--password", default="")
+    p_and.add_argument("--username", default="")
+    p_and.add_argument("--year", default="1995")
+    p_and.add_argument("--month", default="May")
+    p_and.add_argument("--day", default="12")
+    p_and.add_argument("--gender", default="m", choices=["m", "f", "n"])
+    p_and.add_argument("--screenshot", default="", help="失败时截图路径")
+
     sub.add_parser("stats", help="注册 + 存活 + 号段统计")
     sub.add_parser("status")
     sub.add_parser("doctor")
@@ -748,7 +821,7 @@ def main() -> None:
     handlers: dict[str, Callable] = {
         "run": cmd_run, "resume": cmd_resume, "export": cmd_export,
         "list": cmd_list, "status": cmd_status, "doctor": cmd_doctor,
-        "verify": cmd_verify, "stats": cmd_stats,
+        "verify": cmd_verify, "stats": cmd_stats, "android": cmd_android,
     }
     handlers[args.cmd](cfg, args)
 

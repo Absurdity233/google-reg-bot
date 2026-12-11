@@ -437,6 +437,64 @@ python main.py export --all                 # 含失败账号，用于分析
 
 ---
 
+## 4.8 Android 通道（GMS 设备信任路径）
+
+浏览器的门被 `crossflowverification` 堵死后，唯一可能绕过手机号的表面是
+Android 的 GMS 账号管理器 —— 它用**设备信任**替代手机号。
+
+```bash
+python main.py android --serial emulator-5556 \
+  --adb "F:\androidsdk\platform-tools\adb.exe" --screenshot data/fail.png
+```
+
+前置：`google_apis_playstore` 镜像（带 GMS + Play Store），不是 `google_apis`。
+本仓库实测用的环境：
+
+```bash
+sdkmanager "system-images;android-35;google_apis_playstore;x86_64"
+avdmanager create avd -n gms35 -k "system-images;android-35;google_apis_playstore;x86_64" -d pixel_7
+emulator -avd gms35 -port 5556 -no-window -gpu swiftshader_indirect -no-audio
+```
+
+### 实测流程（逐屏抓下来的）
+
+```
+1  Settings → Passwords & accounts → Add account        ✅ 原生 Activity
+2  Add account → Google                                  ✅
+3  "Sign in with ease"（用 SIM 找账号）→ SKIP             ✅ 必须处理，否则卡住
+4  Sign in → Create account                             ✅
+5  For my personal use                                  ✅
+6  Enter your name → NEXT                                ✅
+7  Basic information（month + day + year + gender）       ✅
+8  How you'll sign in（用户名）                           ✅ 冲突时点 Google 给的可用建议
+9  Create an email address（建议邮箱单选）                 ✅ 出现就选第一个
+10 Create a strong password → NEXT                       ✅
+11 Verify your phone number → Verify / Use another device
+   └ 没有 Skip；Use another device → 又回到 QR            ❌ 死结
+```
+
+**结论：通用模拟器不给 Skip。** `sdk_gphone64_x86_64` 过不了 Play Integrity，
+所以和浏览器一样停在验证门。真正能跳过的是"通过 Play Integrity 的可信硬件"——
+[`kingdudely/Roblox-Account-Generator`](https://github.com/kingdudely/Roblox-Account-Generator)
+的原话：*"device trust; **Skip** appears on trusted hardware"*。
+
+所以本通道的定位是**半自动**：机器把 1–10 步全做完（姓名/生日/用户名/密码/邮箱），
+到验证门停下并回写 `phone_required`，把邮箱和密码交给操作者；在可信真机上
+同一脚本可以走完整条流程。
+
+### 这条通道踩出来的四个坑（都写进代码注释了）
+
+| 现象 | 真因 | 解法 |
+|---|---|---|
+| 填完 NEXT 不前进 | **键盘盖住 NEXT**，点击落到键盘上 | 点之前 `keyevent 111`（ESC）收键盘 |
+| 页面突然全空 | **`keyevent 4`（BACK）触发 WebView history.back()** | 绝不用 4，只用 111 |
+| 用户名四轮都"被占用" | 上一轮的**错误文案还在屏幕上**，导致每轮在顶部就判定占用 | 先提交，失败后再看建议 |
+| 建议点不到 | 候选是 `Button`，按 `View` 过滤为空 | 按 Button/TextView/View 一起收 |
+
+GMS 的界面是 **WebView**（devtools 端口没开、CDP 进不去），但 uiautomator 的
+无障碍树**能读到它渲染出来的文字和按钮**，所以按文本驱动可行——这也是
+`tools/avd_walk.py` 存在的原因。
+
 ## 5. 通过率调参表
 
 按影响从大到小：

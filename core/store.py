@@ -58,7 +58,8 @@ CREATE INDEX IF NOT EXISTS idx_ip_time ON accounts(proxy_ip, created_at);
 CREATE INDEX IF NOT EXISTS idx_seed ON accounts(profile_seed);
 """
 
-VALID_STATUS = {"pending", "registering", "created", "failed", "blocked", "abandoned"}
+VALID_STATUS = {"pending", "registering", "created", "failed", "blocked",
+                "abandoned", "phone_required"}
 
 
 @dataclass
