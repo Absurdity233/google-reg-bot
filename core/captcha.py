@@ -23,6 +23,12 @@ from typing import Optional
 
 import requests
 
+try:
+    from playwright.sync_api import Frame, Page
+except ImportError:  # 没有 playwright（CI）时也要能导入本模块
+    Frame = object  # type: ignore[assignment,misc]
+    Page = object  # type: ignore[assignment,misc]
+
 RECAPTCHA_IFRAME_HINTS = [
     'iframe[src*="recaptcha/api2/anchor"]',
     'iframe[src*="recaptcha/enterprise/anchor"]',
