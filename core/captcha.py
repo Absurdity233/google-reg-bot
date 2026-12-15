@@ -22,7 +22,6 @@ from dataclasses import dataclass
 from typing import Optional
 
 import requests
-from playwright.sync_api import Frame, Page
 
 RECAPTCHA_IFRAME_HINTS = [
     'iframe[src*="recaptcha/api2/anchor"]',

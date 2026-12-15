@@ -29,8 +29,14 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
-from playwright.sync_api import Page
-from playwright.sync_api import TimeoutError as PWTimeout
+try:
+    from playwright.sync_api import Page
+    from playwright.sync_api import TimeoutError as PWTimeout
+except ImportError:  # 没有 playwright（CI）时也要能导入本模块
+    Page = object  # type: ignore[assignment,misc]
+
+    class PWTimeout(Exception):  # type: ignore[no-redef]
+        """占位：没有 playwright 就不会有页面，也就不会抛它。"""
 
 from .captcha import CaptchaConfig, CaptchaSolver
 from .flow_signals import (

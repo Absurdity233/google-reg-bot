@@ -26,10 +26,10 @@ import random
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
-from playwright.sync_api import Page
-from playwright.sync_api import TimeoutError as PWTimeout
+if TYPE_CHECKING:  # 只有类型检查时才需要 playwright
+    from playwright.sync_api import Page
 
 from .humanize import Humanizer
 
@@ -166,11 +166,14 @@ def warm(
                     page.mouse.wheel(0, random.randint(80, 400))
                 time.sleep(random.uniform(0.8, 2.2))
             visited.append(url)
-        except PWTimeout:
-            log("    warm ! timeout, skip")
-            continue
         except Exception as exc:
-            log(f"    warm ! {exc.__class__.__name__}, skip")
+            # 用类名判断而不 import playwright：TimeoutError 是内置类型，
+            # PWTimeout 是它的子类别名。这样没装 playwright 的环境（CI）也能跑。
+            name = exc.__class__.__name__
+            if isinstance(exc, TimeoutError) or name == "TimeoutError":
+                log("    warm ! timeout, skip")
+            else:
+                log(f"    warm ! {name}, skip")
             continue
 
         # 站点之间偶尔"离开"（切到 about:blank 再回来），模拟多标签习惯

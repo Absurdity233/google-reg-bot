@@ -20,7 +20,10 @@ import random
 import time
 from dataclasses import dataclass
 
-from playwright.sync_api import Page
+try:
+    from playwright.sync_api import Page
+except ImportError:  # 没有 playwright（CI）时也要能导入本模块
+    Page = object  # type: ignore[assignment,misc]
 
 
 def _clamp(v: float, lo: float, hi: float) -> float:
