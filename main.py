@@ -69,6 +69,7 @@ RETRY_ACTION: dict[str, tuple[Optional[str], int]] = {
     FailCode.PHONE_REJECTED: ("keep", 8),
     FailCode.SMS_TIMEOUT:    ("keep", 8),
     FailCode.CODE_WRONG:     ("keep", 8),
+    FailCode.IP_QUALITY:     ("rotate", 40),
     FailCode.NAV:            ("rotate", 12),
     FailCode.FLOW:           ("rotate", 6),
     FailCode.UNKNOWN:        ("rotate", 6),
@@ -277,6 +278,16 @@ class AccountWorker:
         if used >= max_per_ip:
             self._log(f"[yellow]IP {ep.raw_ip} 今日已用 {used}，跳过[/yellow]")
             return Outcome(False, "ip_quota")
+
+        # IP 质量闸门：机房段/被标记的出口在花掉一个号码之前就拦掉。
+        # 放在这里而不是启动浏览器之后——此时还没有消耗号码，也没有留下 profile。
+        if not ep.usable and self.cfg.get("proxy", {}).get("enabled"):
+            self._log(
+                f"[red]IP 不可用[/red] {ep.raw_ip or 'none'} "
+                f"{ep.quality}: {ep.quality_note}"
+            )
+            if not self.cfg.get("proxy", {}).get("allow_bad_ip"):
+                return Outcome(False, FailCode.IP_QUALITY)
 
         # 第二遍：时区/语言对齐真实出口 IP
         fp = FingerprintProfile.from_seed(seed, "windows", ep.timezone or "UTC", locale)
@@ -666,7 +677,8 @@ def cmd_android(cfg: dict, args) -> None:
     if args.count <= 1:
         adb = ADB(serial=serials[0], adb_path=args.adb or "adb")
         reg = GMSRegistrar(adb, console.print, dump_on_fail=args.screenshot,
-                           fast=args.fast, pace=args.pace)
+                           fast=args.fast, pace=args.pace,
+                           verify_wait_s=args.verify_wait)
         seed = f"android-{int(time.time())}"
         ident = generate_identity("en-US", seed)
         ok, detail = reg.preflight()
@@ -683,7 +695,8 @@ def cmd_android(cfg: dict, args) -> None:
         items = run_batch(serials, args.count, adb_path=args.adb or "adb",
                           log=console.print, first=args.first, last=args.last,
                           password=args.password, year=args.year, month=args.month,
-                          day=args.day, gender=args.gender, fast=args.fast, pace=args.pace)
+                          day=args.day, gender=args.gender, fast=args.fast, pace=args.pace,
+                          verify_wait_s=args.verify_wait)
         pending = []
         for it in items:
             if it.result is None:
@@ -762,8 +775,14 @@ def cmd_doctor(cfg: dict, args) -> None:
     pcfg = cfg.get("proxy", {})
     if pcfg.get("enabled"):
         pl = ProxyPool(pcfg)
-        ep = pl.resolve_geo(pl.build("doctor-probe"))
+        ep = pl.audit("doctor-probe")
         add("proxy", bool(ep.raw_ip), f"{ep.raw_ip or 'none'} {ep.country} {ep.timezone}")
+        # 质量单列一行：连得上 ≠ 能用。机房段同样连得上。
+        if ep.raw_ip:
+            note = ep.quality_note + (f" | {ep.isp}" if ep.isp else "")
+            add(f"proxy:quality[{ep.quality}]", ep.usable, note[:90])
+        else:
+            add("proxy:quality", False, "出口 IP 未知，无法判定")
     else:
         add("proxy", True, "disabled（不推荐用于批量）")
 
@@ -788,6 +807,105 @@ def cmd_doctor(cfg: dict, args) -> None:
     console.print(t)
     if not ok:
         sys.exit(1)
+
+
+def cmd_materials(cfg: dict, args) -> None:
+    """
+    买之前预检：回答"这批物料现在值不值得花钱"。
+
+    为什么单独一条命令：号码是唯一**取号即扣费、不可退**的支出，
+    而 IP 质量、库存、价格都可以在花钱前问出来。doctor 验的是环境，
+    这里验的是物料——两者都过才该按 run。
+    """
+    from core.sms import build_provider, country_id_for
+
+    pcfg = cfg.get("proxy", {})
+    scfg = cfg.get("sms", {})
+    country = (args.country or (pcfg.get("country_pool") or ["US"])[0]).upper()
+    service = args.service or scfg.get("service_code", "go")
+    max_price = float(scfg.get("max_price", 2.0))
+    blocking: list[str] = []
+
+    # ---------------- 1. 出口 IP 质量 ----------------
+    ip_rows: list[tuple[str, str, str, str, str]] = []
+    if pcfg.get("enabled") and pcfg.get("gateway"):
+        pl = ProxyPool(pcfg)
+        for i in range(max(1, int(args.ip_samples))):
+            ep = pl.audit(f"materials-{i}")
+            ip_rows.append((ep.raw_ip or "none", ep.country or "-",
+                            ep.quality or "unknown", ep.isp or ep.org or "-",
+                            ep.quality_note or ""))
+            if not ep.usable:
+                blocking.append(f"IP {ep.raw_ip or '?'} = {ep.quality}")
+    else:
+        # 仿真链路本来就不走代理；真实目标没有代理则是硬阻塞
+        if cfg.get("runtime", {}).get("target") == "mock":
+            note = "仿真目标，不校验代理"
+        else:
+            note = "代理未启用或 gateway 为空"
+            blocking.append(note)
+        ip_rows.append(("-", "-", "skip", "-", note))
+
+    t1 = Table(title=f"出口 IP 质量（抽样 {len(ip_rows) or 1}）", show_header=True)
+    for c in ("ip", "country", "quality", "isp/org", "note"):
+        t1.add_column(c, overflow="fold")
+    if ip_rows:
+        for r in ip_rows:
+            color = "green" if r[2] == "ok" else "red"
+            t1.add_row(r[0], r[1], f"[{color}]{r[2]}[/{color}]", r[3], r[4][:70])
+    else:
+        t1.add_row("-", "-", "[red]skip[/red]", "-", "代理未启用")
+    console.print(t1)
+
+    # ---------------- 2. 号源库存与价格 ----------------
+    quote: dict = {"rows": [], "note": ""}
+    key = str(scfg.get("api_key", ""))
+    if scfg.get("provider") == "mock":
+        quote = {"rows": [{"provider": "mock", "price": 0.0, "count": 9999}],
+                 "note": "仿真 provider，价格无意义"}
+    elif key and "YOUR_" not in key:
+        try:
+            prov = build_provider(scfg, cfg.get("storage", {}).get("db_path", ""))
+            quote = prov.quote(country_id_for(country), service)
+        except Exception as exc:
+            quote = {"rows": [], "note": f"{exc.__class__.__name__}: {str(exc)[:110]}"}
+    else:
+        quote = {"rows": [], "note": "api_key 仍是占位符，无法查库存与价格"}
+
+    t2 = Table(title=f"号源报价（{country}/{service}，单号上限 {max_price:.2f}）",
+               show_header=True)
+    for c in ("provider", "price", "stock", "verdict"):
+        t2.add_column(c)
+    if quote.get("rows"):
+        for r in quote["rows"]:
+            try:
+                price = float(r.get("price", 0))
+                cnt = int(r.get("count", 0))
+            except (TypeError, ValueError):
+                price, cnt = 0.0, 0
+            good = price <= max_price and cnt > 0
+            if not good:
+                blocking.append(f"{r.get('provider')} 报价 {price:.2f} / 库存 {cnt}")
+            t2.add_row(str(r.get("provider")), f"{price:.2f}", str(cnt),
+                       "[green]可买[/green]" if good else "[red]超限或缺货[/red]")
+    else:
+        t2.add_row("-", "-", "-", "[yellow]查不到[/yellow]")
+        blocking.append(f"号源价查不到：{quote.get('note') or 'unknown'}")
+    console.print(t2)
+    if quote.get("note"):
+        console.print(f"  [dim]note: {quote['note']}[/dim]")
+
+    # ---------------- 3. 结论 ----------------
+    t3 = Table(title="materials", show_header=True)
+    t3.add_column("blocking")
+    if blocking:
+        for b in blocking:
+            t3.add_row(f"[red]{b}[/red]")
+        console.print(t3)
+        console.print("[red]结论：先修物料再跑 —— 现在开跑等于拿号码钱试错[/red]")
+        sys.exit(1)
+
+    console.print("[green]结论：物料可用，可以按 run 开跑[/green]")
 
 
 def main() -> None:
@@ -833,7 +951,9 @@ def main() -> None:
     p_and.add_argument("--fast", action="store_true",
                        help="快模式：等待压到 0.6 倍（实测最快且仍稳）")
     p_and.add_argument("--pace", type=float, default=0.0,
-                       help="等待倍率，0 表示按 --fast 走：1.0 稳 / 0.6 快")
+                       help="等待倍率，0 表示按 --fast 走：1.0 稳 / 0.8 快")
+    p_and.add_argument("--verify-wait", type=int, default=0,
+                       help="到手机验证门后等多少秒让人完成（扫脸/补短信）；0=不等")
     p_and.add_argument("--adb", default="", help="adb 可执行文件路径")
     p_and.add_argument("--first", default="")
     p_and.add_argument("--last", default="")
@@ -849,6 +969,11 @@ def main() -> None:
     sub.add_parser("status")
     sub.add_parser("doctor")
 
+    p_mat = sub.add_parser("materials", help="买之前预检：IP 质量 + 号源库存/价格")
+    p_mat.add_argument("--ip-samples", type=int, default=3, help="抽样几条粘性会话")
+    p_mat.add_argument("--country", default=None, help="默认取 country_pool 第一个")
+    p_mat.add_argument("--service", default=None, help="服务码，默认 sms.service_code")
+
     args = ap.parse_args()
     cfg = load_config(args.config)
 
@@ -856,6 +981,7 @@ def main() -> None:
         "run": cmd_run, "resume": cmd_resume, "export": cmd_export,
         "list": cmd_list, "status": cmd_status, "doctor": cmd_doctor,
         "verify": cmd_verify, "stats": cmd_stats, "android": cmd_android,
+        "materials": cmd_materials,
     }
     handlers[args.cmd](cfg, args)
 

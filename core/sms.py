@@ -68,6 +68,18 @@ class BaseSmsProvider:
             time.sleep(self.poll)
         raise SmsError(f"验证码超时 {self.timeout}s (activation={act.activation_id})")
 
+    # ---------------- 预检：库存与价格（不花钱）----------------
+    def quote(self, country: int, service: str) -> dict:
+        """
+        返回 {"provider", "service", "country", "rows": [{price,count}], "note"}。
+        默认不支持——宁可在预检里显式说"这个平台查不到"，
+        也不要拿 request_number 去试（那是真花钱）。
+        """
+        return {
+            "provider": self.name, "service": service, "country": country,
+            "rows": [], "note": "该 provider 未实现库存/价格查询",
+        }
+
 
 class SmsActivate(BaseSmsProvider):
     """sms-activate.org —— 老牌，号码池大，Google 服务码是 'go'"""
@@ -106,6 +118,38 @@ class SmsActivate(BaseSmsProvider):
 
     def cancel(self, act: Activation) -> None:
         self._call(action="setStatus", id=act.activation_id, status=8)
+
+    def quote(self, country: int, service: str) -> dict:
+        """getPrices 返回 {country: {service: {cost, count, ...}}}"""
+        import json as _json
+
+        out = {
+            "provider": self.name, "service": service, "country": country,
+            "rows": [], "note": "",
+        }
+        try:
+            resp = self._call(action="getPrices", service=service, country=country)
+            data = _json.loads(resp)
+        except Exception as exc:
+            out["note"] = f"价格查询失败: {exc.__class__.__name__}"
+            return out
+
+        node = data.get(str(country)) or data.get(country)
+        if not isinstance(node, dict):
+            out["note"] = "该国家无返回（未必缺货，可能服务码不对）"
+            return out
+        by_service = node.get(service, node)
+        if not isinstance(by_service, dict):
+            out["note"] = "服务码无返回"
+            return out
+        try:
+            out["rows"].append({
+                "price": float(by_service.get("cost", 0)),
+                "count": int(by_service.get("count", 0)),
+            })
+        except (TypeError, ValueError):
+            out["note"] = f"字段形态异常: {list(by_service)[:4]}"
+        return out
 
 
 class Smspool(BaseSmsProvider):
@@ -182,6 +226,14 @@ class MockSms(BaseSmsProvider):
     def cancel(self, act: Activation) -> None:
         pass
 
+    def quote(self, country: int, service: str) -> dict:
+        # 仿真 provider 给一行固定报价，让离线预检也能跑通整张表
+        return {
+            "provider": self.name, "service": service, "country": country,
+            "rows": [{"price": 0.0, "count": 9999}],
+            "note": "仿真数据",
+        }
+
 
 class FiveSim(BaseSmsProvider):
     """
@@ -237,6 +289,44 @@ class FiveSim(BaseSmsProvider):
         requests.get(
             f"{self.BASE}/user/cancel/{act.activation_id}", headers=self._headers(), timeout=20
         )
+
+    def quote(self, country: int, service: str) -> dict:
+        """
+        guest/prices 的形状是 {country: {product: {cost, count, rate}}}。
+        注意这里用的是 5sim 自己的国家名（usa/england…），和国家代码不是一套。
+        """
+        out = {
+            "provider": self.name, "service": service, "country": country,
+            "rows": [], "note": "",
+        }
+        cname = self._country()
+        product = self._product()
+        try:
+            r = requests.get(
+                f"{self.BASE}/guest/prices",
+                params={"country": cname, "product": product},
+                timeout=25,
+            )
+            if r.status_code != 200:
+                out["note"] = f"HTTP {r.status_code}"
+                return out
+            data = r.json() or {}
+        except Exception as exc:
+            out["note"] = f"价格查询失败: {exc.__class__.__name__}"
+            return out
+
+        node = (data.get(cname) or {}).get(product) or {}
+        if not node:
+            out["note"] = f"{cname}/{product} 无返回（可能缺货或产品名不对）"
+            return out
+        try:
+            out["rows"].append({
+                "price": float(node.get("cost", 0)),
+                "count": int(node.get("count", 0)),
+            })
+        except (TypeError, ValueError):
+            out["note"] = f"字段形态异常: {list(node)[:4]}"
+        return out
 
 
 class SmsMan(BaseSmsProvider):
@@ -465,6 +555,21 @@ class SmsRouter(BaseSmsProvider):
     def record_outcome(self, act: Activation, ok: bool) -> None:
         """注册结果回写：码错了也算这个号段的一次失败"""
         self.ledger.record(act.phone, ok)
+
+    def quote(self, country: int, service: str) -> dict:
+        """把链上每家的报价摊平，便于预检一次看完"""
+        rows: list[dict] = []
+        notes: list[str] = []
+        for name, prov in self._pool.items():
+            q = prov.quote(country, service)
+            for r in q.get("rows", []):
+                rows.append({"provider": name, **r})
+            if q.get("note"):
+                notes.append(f"{name}: {q['note']}")
+        return {
+            "provider": "router", "service": service, "country": country,
+            "rows": rows, "note": "; ".join(notes),
+        }
 
 
 def make_provider(cfg: dict) -> BaseSmsProvider:

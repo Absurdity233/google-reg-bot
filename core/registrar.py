@@ -110,6 +110,7 @@ class FailCode:
     CAPTCHA = "captcha_failed"       # 验证码解不掉 → 换 IP 重开
     CROSSFLOW = "crossflow_verify"   # QR 跨设备验证死路 → 换 seed + 换 IP
     PHONE_REJECTED = "phone_rejected"  # 号码脏 → 只换号
+    IP_QUALITY = "ip_quality"        # 出口 IP 是机房/被标记 → 换 IP 再谈
     SMS_TIMEOUT = "sms_timeout"      # 收不到码 → 只换号
     USERNAME = "username_taken"      # 用户名冲突耗尽 → 换 seed
     CODE_WRONG = "code_wrong"        # 码错了 → 只换号

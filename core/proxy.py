@@ -61,6 +61,78 @@ def is_local_proxy(url: str) -> bool:
     return host in LOCAL_HOSTS
 
 
+# ======================================================================
+# IP 质量闸门
+# ======================================================================
+# 为什么单独一层：resolve_geo 只回答"我在哪"，不回答"我值不值得用"。
+# 机房段（AWS/GCP/DO/Hetzner…）的 countryCode 同样可以是 US，timezone 同样
+# 正确，指纹对齐得天衣无缝，然后你为一个号码付钱、在 reCAPTCHA 上拿 0 分。
+#
+# 判据分两类，先看硬证据（ip-api 的 hosting/proxy 布尔），
+# 再看名称启发式（ISP/ORG/AS 里的机房关键词）——后者是兜底，
+# 因为部分代理供应商会把自己的段注册成 ISP 名字。
+
+DATACENTER_HINTS = (
+    "amazon", "aws", "google cloud", "google llc", "digitalocean", "hetzner",
+    "ovh", "vultr", "linode", "akamai", "azure", "microsoft", "oracle",
+    "alibaba", "aliyun", "tencent", "ucloud", "huawei cloud", "m247",
+    "choopa", "leaseweb", "contabo", "scaleway", "cloudflare", "fastly",
+    "quadranet", "psychz", "colocation", "datacenter", "data center",
+    "server", "hosting", "vps", "colo",
+)
+
+RESIDENTIAL_HINTS = ("comcast", "at&t", "verizon", "cox", "charter", "spectrum",
+                     "centurylink", "frontier", "bt ", "sky broadband",
+                     "virgin media", "deutsche telekom", "orange", "vodafone")
+
+
+def ip_quality_verdict(
+    info: dict,
+    allow_datacenter: bool = False,
+    allow_flagged: bool = False,
+) -> tuple[str, str]:
+    """
+    纯函数：把 ip-api 的一行结果判成 ok / datacenter / flagged / unknown。
+
+    info 期望字段：isp, org, as, hosting, proxy, mobile（缺失视为 None）
+
+    返回 (verdict, note)。不给网络、不给全局状态，所以可单测。
+    """
+    isp = str(info.get("isp") or "")
+    org = str(info.get("org") or "")
+    asn = str(info.get("as") or "")
+    hosting = info.get("hosting")
+    proxy_flag = info.get("proxy")
+    mobile = info.get("mobile")
+
+    blob = " ".join((isp, org, asn)).lower()
+
+    if hosting is None and proxy_flag is None and not isp:
+        return "unknown", "ip-api 未返回质量字段（换查询端点或加 fields）"
+
+    # 1) 硬证据优先
+    if proxy_flag is True and not allow_flagged:
+        return "flagged", f"ip-api 标记 proxy=true ({isp or org or asn})"
+    if hosting is True and not allow_datacenter:
+        return "datacenter", f"ip-api 标记 hosting=true ({isp or org or asn})"
+
+    # 2) 名称启发式：只在没有硬证据反驳时使用
+    hit = next((h for h in DATACENTER_HINTS if h in blob), "")
+    if hit and hosting is not True and not allow_datacenter:
+        return "datacenter", f"ISP/ORG/AS 含机房关键词「{hit}」({isp or org or asn})"
+    if hit and allow_datacenter:
+        return "ok", f"机房段但已放行（{hit}）"
+
+    if mobile is True:
+        return "ok", f"移动出口 ({isp or org})"
+    if any(r in blob for r in RESIDENTIAL_HINTS):
+        return "ok", f"住宅 ISP ({isp or org})"
+    if hosting is False and proxy_flag is False:
+        return "ok", f"ip-api 判定非机房/非代理 ({isp or org or asn})"
+
+    return "ok", f"未命中风险特征 ({isp or org or asn})"
+
+
 @dataclass
 class ProxyEndpoint:
     url: str
@@ -69,6 +141,15 @@ class ProxyEndpoint:
     country: str = ""
     timezone: str = "UTC"
     city: str = ""
+    # ---- 质量字段（ip-api 的 isp/org/as/hosting/proxy/mobile）----
+    isp: str = ""
+    org: str = ""
+    asn: str = ""
+    hosting: Optional[bool] = None
+    proxy_flag: Optional[bool] = None
+    mobile: Optional[bool] = None
+    quality: str = ""       # ok | datacenter | flagged | unknown
+    quality_note: str = ""
 
     @property
     def host(self) -> str:
@@ -78,6 +159,11 @@ class ProxyEndpoint:
     @property
     def valid(self) -> bool:
         return bool(self.url) and parse_proxy_url(self.url) is not None
+
+    @property
+    def usable(self) -> bool:
+        """注册前唯一该看的判据：出口 IP 是否值得烧一个号"""
+        return self.quality == "ok"
 
 
 class ProxyPool:
@@ -161,8 +247,26 @@ class ProxyPool:
         }
 
     # ------------------------------------------------------------------
+    GEO_FIELDS = "status,countryCode,timezone,city,isp,org,as,hosting,proxy,mobile"
+
+    def _geo_url(self, ip: str) -> str:
+        """
+        配置里的 geo_lookup_url 可能只带 countryCode,timezone,city。
+        质量闸门要 isp/org/as/hosting/proxy/mobile，缺字段就补上，
+        否则 ip-api 会用默认精简响应，hosting 永远是 None，闸门无法判定。
+        """
+        tpl = self.geo_url.format(ip=ip)
+        if "fields=" in tpl:
+            head, _, fields = tpl.partition("fields=")
+            have = {f.strip() for f in fields.split(",") if f.strip()}
+            need = [f for f in self.GEO_FIELDS.split(",") if f not in have]
+            if not need:
+                return tpl
+            return f"{head}fields={fields},{','.join(need)}"
+        return f"{tpl}?fields={self.GEO_FIELDS}"
+
     def resolve_geo(self, ep: ProxyEndpoint) -> ProxyEndpoint:
-        """通过代理本身去问"我出去是什么 IP"，再反查归属地"""
+        """通过代理本身去问"我出去是什么 IP"，再反查归属地 + 质量"""
         if not ep.url:
             return ep
         proxies = {"http": ep.url, "https": ep.url}
@@ -171,13 +275,33 @@ class ProxyPool:
             ip = r.json().get("ip") if "json" in r.headers.get("content-type", "") else r.text.strip()
             if ip:
                 ep.raw_ip = ip
-                geo = requests.get(self.geo_url.format(ip=ip), timeout=15).json()
+                geo = requests.get(self._geo_url(ip), timeout=15).json()
                 ep.country = geo.get("countryCode", "")
                 ep.timezone = geo.get("timezone", "UTC") or "UTC"
                 ep.city = geo.get("city", "")
+                ep.isp = geo.get("isp", "") or ""
+                ep.org = geo.get("org", "") or ""
+                ep.asn = geo.get("as", "") or ""
+                ep.hosting = geo.get("hosting")
+                ep.proxy_flag = geo.get("proxy")
+                ep.mobile = geo.get("mobile")
+                ep.quality, ep.quality_note = ip_quality_verdict(
+                    geo,
+                    allow_datacenter=bool(self.cfg.get("allow_datacenter", False)),
+                    allow_flagged=bool(self.cfg.get("allow_flagged_ip", False)),
+                )
         except Exception as exc:  # 代理挂了就走直连，不阻塞主流程
             print(f"  [proxy] geo resolve failed: {exc}")
+        if not ep.raw_ip and not ep.quality:
+            # 没拿到出口 IP 就不能算 ok：闸门必须给出可解释的拒绝理由，
+            # 否则日志里只剩一个空字符串，排查时看不出是代理挂了还是查不到 geo。
+            ep.quality = "unknown"
+            ep.quality_note = "出口 IP 未取到（代理不通或 health_check 不可达）"
         return ep
+
+    def audit(self, session_id: str = "audit-probe") -> ProxyEndpoint:
+        """不动账号账本，只回答"现在这条会话的出口 IP 值不值得用" """
+        return self.resolve_geo(self.build(session_id))
 
     def check_quota(self, ep: ProxyEndpoint) -> bool:
         if not ep.raw_ip:

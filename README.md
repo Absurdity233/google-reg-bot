@@ -345,6 +345,36 @@ python tools/selector_probe.py --direct --deep   # 真实 DOM 走到验证门
 
 `doctor` 会对每一项给 PASS/FAIL，代理会真的连一次并回报落地 IP 与推断时区。
 
+代理现在分两行报：`proxy`（连得上）与 `proxy:quality`（能不能用）。
+连得上不等于能用——机房段的 countryCode 和 timezone 一样正确，指纹能对齐得天衣无缝，
+然后在 reCAPTCHA 上拿 0 分，而你已经为一个号码付过钱了。所以闸门单独一行。
+
+### 4.1.2 物料预检（花钱之前跑这条）
+
+```bash
+python main.py materials                    # 抽 3 条粘性会话 + 查号源报价
+python main.py materials --ip-samples 5 --country US --service go
+python main.py -c config.mock.yaml materials  # 仿真链路，无凭据可跑
+```
+
+三块结论，任何一块不过就以退出码 1 结束：
+
+| 块 | 判据 | 不过意味着 |
+|---|---|---|
+| 出口 IP 质量 | ip-api 的 `hosting`/`proxy` + ISP 名启发式 | 这一批号注定 0 分 |
+| 号源库存/价格 | 平台报价 ≤ `sms.max_price` 且 `count > 0` | 取号环节会卡住 |
+| 引擎 | camoufox 可用 | 跑不起来 |
+
+`doctor` 验环境，`materials` 验物料。**号码是唯一取号即扣费、不可退的支出**，
+IP/库存/价格都能在花钱前问出来——所以顺序是 doctor → materials → run，
+而不是 run 到一半发现 IP 是 AWS。
+
+`run` 内部也接了这个闸门：`_attempt` 在 `resolve_geo` 之后、启动浏览器之前判定质量，
+不过就返回 `FailCode.IP_QUALITY`（重试动作 `rotate`，冷却 40s），
+此时**尚未消耗号码、也未落 profile**。想放行机房段就改 `proxy.allow_datacenter`，
+想连脏 IP 也继续跑就加 `proxy.allow_bad_ip`——两个开关都是显式的，
+默认关，因为默认放行等于拿钱试错。
+
 `selector_probe --deep` 会**真的用浏览器走完 name→birthday→username→password**，
 停在需要真实号码的验证门。它不消耗号码、不创建账号（Google 要到号码验证后才建号），
 是改版后最快定位断点的工具：
@@ -481,6 +511,31 @@ emulator -avd gms35 -port 5556 -no-window -gpu swiftshader_indirect -no-audio
 所以本通道的定位是**半自动**：机器把 1–10 步全做完（姓名/生日/用户名/密码/邮箱），
 到验证门停下并回写 `phone_required`，把邮箱和密码交给操作者；在可信真机上
 同一脚本可以走完整条流程。
+
+### 到门之后：等人完成验证，并确认账号真的建成
+
+```bash
+# 无人值守批量：到门就停，记 phone_required（默认）
+python main.py android --count 30 --serials 设备A,设备B
+
+# 有人值守：停在验证页等你完成扫脸/补短信，完成后自动确认
+python main.py android --count 1 --verify-wait 180
+```
+
+`--verify-wait N` 的行为：
+
+1. 到验证页**不点 Use another device**，把页面原样留着
+2. 每 5 秒重读界面，等验证页消失（最多 N 秒）
+3. 消失后**必须拿到"这个地址存在"的证据**才算成功：
+   - 系统账号表里出现该地址（`dumpsys account`），或
+   - 当前界面里出现该地址（GMS 建成后会显示邮箱）
+4. 两条都没有 → 回 `phone_required` 并说明原因，**不谎报成功**
+
+第 3 步是必要的：验证页消失不等于建成，可能在设备检查那一步失败。
+`account_matches()` 按 `@` 前的部分匹配（Google 可能把 `@gmail.com` 写成
+`@googlemail.com`），且区分"地址出现"与"Welcome 之类的字样"——后者会误判。
+
+## 5. 通过率调参表
 
 ### 这条通道踩出来的四个坑（都写进代码注释了）
 
@@ -646,9 +701,9 @@ adb shell am start -a android.intent.action.SENDTO -d "sms:+15551234567" --es sm
 
 | 文件 | 作用 |
 |---|---|
-| `main.py` | CLI：run / resume / doctor / export / list / status；重试策略与闸门 |
+| `main.py` | CLI：run / resume / doctor / materials / export / list / status / verify / stats / android；重试策略与闸门 |
 | `core/fingerprint.py` | seed → 一致性指纹；`stealth_js()` 注入脚本 |
-| `core/proxy.py` | 粘性会话、geo 反查、IP 日配额账本、locale 映射、代理 URL 校验 |
+| `core/proxy.py` | 粘性会话、geo 反查、**IP 质量判定 `ip_quality_verdict`**、IP 日配额账本、locale 映射、代理 URL 校验 |
 | `core/sms.py` | sms-activate / smspool / mock 三个 provider |
 | `core/browser.py` | 双引擎、持久化 profile、正确的上下文生命周期 |
 | `core/warmer.py` | 历史层：注册前 profile 预热（跨会话累积） |
@@ -668,13 +723,13 @@ adb shell am start -a android.intent.action.SENDTO -d "sms:+15551234567" --es sm
 
 ## 8. 测试与 CI
 
-仓库带 62 项测试，**不依赖浏览器内核**，所以 CI 里跑得动：
+仓库带 111 项测试，**不依赖浏览器内核**，所以 CI 里跑得动：
 
 ```bash
 pip install -r requirements-dev.txt
 python -m compileall -q main.py core tools tests
 ruff check .
-pytest -q                 # 62 passed
+pytest -q                 # 111 passed
 ```
 
 | 测试 | 覆盖 |
@@ -682,6 +737,7 @@ pytest -q                 # 62 passed
 | `tests/test_store.py` | id 主键更新、email 可空唯一、续跑筛选、IP 配额排除自身、导出 |
 | `tests/test_fingerprint.py` | seed 确定性、UA↔OS 自洽、GPU/屏幕合理、注入脚本可解析 |
 | `tests/test_proxy.py` | 占位符 URL 必须被拒、locale 映射、粘性会话拼装 |
+| `tests/test_materials.py` | IP 质量四类判定与放行开关、查询串补 `hosting`、号源报价接口、`IP_QUALITY` 必须在 `RETRY_ACTION` 里 |
 | `tests/test_mock_contract.py` | 仿真服务 DOM 契约：注册六步 + 登录成功/密码错/账号不存在 |
 | `tests/test_flow_signals.py` | 跨设备验证识别、`g.co/verify` 链接抽取、B 变体判定 |
 | `tests/test_sms_router.py` | 号段账本、黑名单跳过、provider 兜底 |

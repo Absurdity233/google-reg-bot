@@ -33,6 +33,12 @@ proxy:
   health_check_url: "https://api.ipify.org?format=json"
   geo_lookup_url: "http://ip-api.com/json/{ip}?fields=countryCode,timezone,city"
   max_per_ip_per_day: 1     # 同一出口 IP 每天最多注册 1 个
+  # ---- IP 质量闸门（materials / run 都会读）----
+  # 默认 False = 机房段与 proxy=true 的出口在花掉号码**之前**被拦下。
+  # 只有明确知道自己在做什么才打开；打开等于把一堆注定 0 分的 IP 放进流程。
+  allow_datacenter: false
+  allow_flagged_ip: false
+  allow_bad_ip: false       # run 期间质量不过时是否仍然继续（默认不继续）
 
 # ---------- 手机号 ----------
 sms:

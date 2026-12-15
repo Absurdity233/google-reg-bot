@@ -195,6 +195,32 @@ def spinners(nodes: Iterable[Node]) -> list[Node]:
     return [n for n in walk(nodes) if n.cls.endswith("Spinner") and n.enabled]
 
 
+def account_matches(accounts: Iterable[str], email: str) -> Optional[str]:
+    """
+    在账号表里找与 email 对应的那一个（不区分大小写，按 @ 前的部分比）。
+
+    为什么按 local part 比：Google 可能在确认阶段改写地址（建议邮箱），
+    但前缀是我们提交过的那个，用它匹配更稳。
+    """
+    local = (email or "").split("@")[0].lower()
+    if not local:
+        return None
+    for a in accounts:
+        if a.split("@")[0].lower() == local:
+            return a
+    return None
+
+
+def parse_google_accounts(dumpsys_text: str) -> list[str]:
+    """
+    从 `dumpsys account` 的输出里抠出 Google 账号。
+
+    行形如：`Account {name=xxx@gmail.com, type=com.google}`
+    只认 type=com.google，别的类型（比如 com.whatsapp）不算。
+    """
+    return sorted(set(re.findall(r"name=([^,\s]+), type=com\.google(?![\w.])", dumpsys_text or "")))
+
+
 # --------------------------------------------------------------------------
 # ADB
 # --------------------------------------------------------------------------
@@ -325,7 +351,8 @@ class GMSRegistrar:
     """驱动 GMS 账号管理器建号。到手机验证门停下，把邮箱/密码交回调用方。"""
 
     def __init__(self, adb: ADB, log: Callable[[str], None] = print,
-                 dump_on_fail: str = "", fast: bool = False, pace: float = 0.0):
+                 dump_on_fail: str = "", fast: bool = False, pace: float = 0.0,
+                 verify_wait_s: int = 0):
         self.adb = adb
         self.log = log
         self.dump_on_fail = dump_on_fail
@@ -342,6 +369,9 @@ class GMSRegistrar:
         else:
             self.pace = 1.0
         self._cache: Optional[list[Node]] = None
+        # 到了手机验证门之后等多久让人完成验证（扫脸/补短信）。
+        # 0 = 不等，立刻判 phone_required（无人值守批量用这个）。
+        self.verify_wait_s = verify_wait_s
 
     def _sleep(self, seconds: float) -> None:
         time.sleep(seconds * self.pace)
@@ -646,6 +676,33 @@ class GMSRegistrar:
                 return n
         return None
 
+    def device_accounts(self) -> list[str]:
+        """设备上已登录的 Google 账号（建成的唯一硬证据）"""
+        return parse_google_accounts(self.adb.shell("dumpsys account 2>/dev/null"))
+
+    def _confirm_created(self, email: str) -> tuple[bool, str]:
+        """
+        确认账号真的建成了。
+
+        两个信号，任一成立即可：
+          1. 系统账号表里出现该地址（最硬，但 Android 15 起 `dumpsys account`
+             对 shell 收紧，可能读不到）
+          2. 当前界面里出现该地址（GMS 建成后会显示账号邮箱）
+        只认"地址出现"这种特异性证据，不用 "Welcome" 之类别名免得误判。
+        """
+        hit = account_matches(self.device_accounts(), email)
+        if hit:
+            return True, f"账号表里已有 {hit}"
+
+        nodes = self._ui(refresh=True)
+        local = (email or "").split("@")[0].lower()
+        if local:
+            text = " ".join(n.label for n in walk(nodes)).lower()
+            if local in text:
+                return True, f"界面上出现了 {local}"
+
+        return False, "既没读到账号表，界面上也没有该地址"
+
     def _step_verify(self, email: str, password: str) -> AndroidResult:
         oknodes = self._wait_words(TXT_PHONE_GATE + TXT_QR, "验证门", timeout=40)
         if oknodes is None:
@@ -663,7 +720,39 @@ class GMSRegistrar:
             return AndroidResult(True, STEP_OK, email=email, password=password,
                                  detail="skip 成功", steps=self.steps)
 
-        # 没有 Skip：点 Use another device 看是否给我们别的路
+        # 没有人可点 Skip。两条出路：
+        #   verify_wait_s > 0 → 页面保持不动，等操作者在设备上完成验证
+        #                       （真机是"扫脸"，有 SIM 时是补发短信）
+        #   verify_wait_s = 0 → 立刻判 phone_required，交给上层换号/换设备
+        if self.verify_wait_s > 0:
+            self.log(f"  [..] 停在这里等你完成设备验证（最多 {self.verify_wait_s}s）")
+            self.log("       真机就对镜头扫脸；有 SIM 就按提示补发短信。不要关掉这个页面。")
+            end_t = time.time() + self.verify_wait_s
+            passed = False
+            while time.time() < end_t:
+                self._sleep(5)
+                nodes = self._ui(refresh=True)
+                if self._find(nodes, TXT_PHONE_GATE + TXT_QR) is None:
+                    passed = True
+                    break
+            if not passed:
+                return AndroidResult(False, STEP_PHONE_REQUIRED, email=email,
+                                     password=password,
+                                     detail=f"等待 {self.verify_wait_s}s 未完成验证",
+                                     steps=self.steps)
+
+            # 验证页消失 ≠ 账号建成，必须拿到"地址存在"的证据
+            self._sleep(3)
+            confirmed, why = self._confirm_created(email)
+            if confirmed:
+                self.log(f"  [OK] {why}")
+                return AndroidResult(True, STEP_OK, email=email, password=password,
+                                     detail=f"人工验证完成（{why}）", steps=self.steps)
+            self.log(f"  [?] {why}")
+            return AndroidResult(False, STEP_PHONE_REQUIRED, email=email, password=password,
+                                 detail="验证页消失但账号未确认", steps=self.steps)
+
+        # 无人值守：点 Use another device 看是否给我们别的路
         if self._tap_words(TXT_ANOTHER_DEVICE, "Use another device", timeout=5):
             self._sleep(3)
             nodes = self._ui()
@@ -721,6 +810,7 @@ def run_batch(
     gender: str = "m",
     fast: bool = False,
     pace: float = 0.0,
+    verify_wait_s: int = 0,
 ) -> list[BatchItem]:
     """
     在多个设备上并行建号，每个设备跑自己的账号队列。
@@ -762,7 +852,7 @@ def run_batch(
                 f"{random.randint(1000, 9999)}!"
             )
             reg = GMSRegistrar(adb, log=lambda m, s=serial, i=idx: log(f"[{s}#{i}] {m}"),
-                               fast=fast, pace=pace)
+                               fast=fast, pace=pace, verify_wait_s=verify_wait_s)
             item = BatchItem(serial=serial, index=idx)
             try:
                 # 每台设备上的每个账号都从干净状态开始
