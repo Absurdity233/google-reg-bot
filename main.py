@@ -949,7 +949,7 @@ def main() -> None:
     p_and.add_argument("--serials", default="", help="多设备并行，逗号分隔；省略则自动发现在线设备")
     p_and.add_argument("--count", type=int, default=1, help="批量个数（>1 时多设备并行跑队列）")
     p_and.add_argument("--fast", action="store_true",
-                       help="快模式：等待压到 0.6 倍（实测最快且仍稳）")
+                       help="快模式：等待压到 0.8 倍（0.6 会等不到生日页，0.8 是安全上限）")
     p_and.add_argument("--pace", type=float, default=0.0,
                        help="等待倍率，0 表示按 --fast 走：1.0 稳 / 0.8 快")
     p_and.add_argument("--verify-wait", type=int, default=0,
